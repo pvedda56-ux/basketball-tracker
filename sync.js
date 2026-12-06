@@ -1,0 +1,204 @@
+/* Sync with the shared family database (Supabase).
+   The phone's own storage stays the source during a game; this copies games up
+   and down whenever there is a connection. A whole game travels together with
+   its taps, and the copy that was changed most recently wins. */
+(function () {
+  'use strict';
+
+  const cfg = window.APP_CONFIG || {};
+  const BASE = String(cfg.SUPABASE_URL || '').replace(/\/+$/, '');
+  const KEY = String(cfg.SUPABASE_KEY || '');
+  const configured = !!(BASE && KEY);
+
+  const FIELDS = {
+    id: 'id', playerId: 'player_id', teamId: 'team_id', season: 'season', opponent: 'opponent',
+    location: 'location', date: 'date', startedAt: 'started_at', endedAt: 'ended_at', status: 'status',
+    periodFormat: 'period_format', periodMinutes: 'period_minutes', foulLimit: 'foul_limit',
+    period: 'period', ourScore: 'our_score', theirScore: 'their_score', result: 'result',
+    starter: 'starter', minutes: 'minutes', deviceId: 'device_id', deleted: 'deleted', updatedAt: 'updated_at'
+  };
+
+  let session = null;
+  let busy = false;
+  let again = false;
+  const state = { lastAt: null, error: null };
+  let onChange = function () {};
+
+  async function load() {
+    session = (await DB.get('meta', 'session')) || null;
+    const l = await DB.get('meta', 'lastSync');
+    if (l) state.lastAt = l.at;
+  }
+
+  /* ---------- sign-in ---------- */
+  async function authCall(grant, body) {
+    const res = await fetch(BASE + '/auth/v1/token?grant_type=' + grant, {
+      method: 'POST', headers: { apikey: KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const e = new Error(j.error_description || j.msg || j.message || ('Sign-in failed (' + res.status + ')'));
+      e.status = res.status;
+      throw e;
+    }
+    return j;
+  }
+  async function setSession(j, email) {
+    session = {
+      key: 'session', access_token: j.access_token, refresh_token: j.refresh_token,
+      expires_at: Date.now() + (j.expires_in || 3600) * 1000, email: (j.user && j.user.email) || email
+    };
+    await DB.put('meta', session);
+  }
+  async function signIn(email, password) {
+    if (!configured) throw new Error('The family database is not set up yet.');
+    const j = await authCall('password', { email: email, password: password });
+    await setSession(j, email);
+    state.error = null;
+  }
+  async function signOut() {
+    session = null;
+    await DB.del('meta', 'session');
+  }
+  async function token() {
+    if (!session) throw new Error('Not signed in');
+    if (session.expires_at - 60000 < Date.now()) {
+      try {
+        await setSession(await authCall('refresh_token', { refresh_token: session.refresh_token }), session.email);
+      } catch (e) {
+        if (e.status) { await signOut(); throw new Error('Signed out. Sign in again in Settings.'); }
+        throw e; // no connection: keep the sign-in and try later
+      }
+    }
+    return session.access_token;
+  }
+
+  async function rest(method, path, body, prefer) {
+    const t = await token();
+    const headers = { apikey: KEY, Authorization: 'Bearer ' + t };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (prefer) headers.Prefer = prefer;
+    const res = await fetch(BASE + '/rest/v1/' + path, {
+      method: method, headers: headers, body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      let msg = txt;
+      try { msg = JSON.parse(txt).message || txt; } catch (e) { /* keep text */ }
+      throw new Error('Family database said: ' + (msg || res.status));
+    }
+    return method === 'GET' ? res.json() : null;
+  }
+
+  /* ---------- row <-> record ---------- */
+  function toRow(g) {
+    const r = {};
+    for (const k in FIELDS) r[FIELDS[k]] = g[k] === undefined ? null : g[k];
+    r.deleted = !!g.deleted;
+    return r;
+  }
+  function fromRow(r) {
+    const g = {};
+    for (const k in FIELDS) g[k] = r[FIELDS[k]];
+    return g;
+  }
+  function eventToRow(e) {
+    return { id: e.id, game_id: e.gameId, player_id: e.playerId || null, stat: e.stat,
+      value: e.value == null ? null : String(e.value), period: e.period, ts: e.ts };
+  }
+  function eventFromRow(r) {
+    let v = r.value;
+    if (r.stat === 'score_us' || r.stat === 'score_them') v = Number(v) || 0;
+    else if (v === '1') v = 1;
+    return { id: r.id, gameId: r.game_id, playerId: r.player_id, stat: r.stat, value: v, period: r.period, ts: Number(r.ts) };
+  }
+
+  /* ---------- the sync itself ---------- */
+  async function pushGame(g) {
+    const stamp = g.updatedAt; // taps made while this runs bump updatedAt, so they go next time
+    const events = g.deleted ? [] : await DB.byIndex('statEvents', 'gameId', g.id);
+    await rest('DELETE', 'stat_events?game_id=eq.' + encodeURIComponent(g.id));
+    if (events.length) await rest('POST', 'stat_events', events.map(eventToRow), 'resolution=merge-duplicates');
+    const row = toRow(g);
+    row.updated_at = stamp;
+    await rest('POST', 'games', [row], 'resolution=merge-duplicates'); // game row goes last: it is the "this is complete" marker
+    const now = await DB.get('games', g.id);
+    if (now) { now.syncedAt = stamp; await DB.put('games', now); }
+  }
+
+  async function pullGame(row) {
+    const g = fromRow(row);
+    g.syncedAt = g.updatedAt;
+    const rows = g.deleted ? [] : await rest('GET', 'stat_events?select=*&order=ts.asc&game_id=eq.' + encodeURIComponent(g.id));
+    await DB.deleteGame(g.id);
+    for (const r of rows) await DB.put('statEvents', eventFromRow(r));
+    await DB.put('games', g);
+  }
+
+  async function run() {
+    const remote = await rest('GET', 'games?select=*');
+    const remoteById = {};
+    for (const r of remote) remoteById[r.id] = r;
+    const local = await DB.all('games');
+    const localById = {};
+    let pushed = 0, pulled = 0;
+    for (const g of local) {
+      localById[g.id] = g;
+      const r = remoteById[g.id];
+      if (!r || g.updatedAt > Number(r.updated_at)) { await pushGame(g); pushed++; }
+    }
+    for (const r of remote) {
+      const g = localById[r.id];
+      if (!g || Number(r.updated_at) > g.updatedAt) { await pullGame(r); pulled++; }
+      else if (g.syncedAt !== g.updatedAt && Number(r.updated_at) === g.updatedAt) { g.syncedAt = g.updatedAt; await DB.put('games', g); }
+    }
+    return { pushed: pushed, pulled: pulled };
+  }
+
+  /* Ask for a sync. Safe to call often; only one runs at a time. */
+  async function kick() {
+    if (!configured || !session) return;
+    if (busy) { again = true; return; }
+    if (navigator.onLine === false) { onChange({ pulled: 0 }); return; }
+    busy = true;
+    let result = { pushed: 0, pulled: 0 };
+    try {
+      result = await run();
+      state.error = null;
+      state.lastAt = Date.now();
+      await DB.put('meta', { key: 'lastSync', at: state.lastAt });
+    } catch (e) {
+      console.error(e);
+      state.error = (e && e.message) || 'unknown problem';
+      if (/Failed to fetch|NetworkError|Load failed/i.test(state.error)) state.error = 'could not reach the family database';
+    }
+    busy = false;
+    onChange(result);
+    if (again) { again = false; kick(); }
+  }
+
+  /* One plain sentence for the screen. Never claims "synced" when it isn't. */
+  async function statusText() {
+    if (!configured) return 'Family sharing is not set up. Games are saved on this phone only.';
+    if (!session) return 'Not signed in. Games are saved on this phone only.';
+    const games = await DB.all('games');
+    const waiting = games.filter((g) => g.syncedAt !== g.updatedAt).length;
+    const wait = waiting ? waiting + (waiting === 1 ? ' game' : ' games') + ' waiting to upload. ' : '';
+    if (busy) return 'Syncing…';
+    if (state.error) return 'SYNC FAILED: ' + state.error + '. ' + wait + 'Games are still safe on this phone.';
+    if (navigator.onLine === false) return 'No connection. ' + wait + 'Will sync when there is signal.';
+    if (waiting) return wait;
+    if (!state.lastAt) return 'Signed in. Not synced yet.';
+    return 'Synced with the family account at ' +
+      new Date(state.lastAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.';
+  }
+
+  window.addEventListener('online', kick);
+
+  window.Sync = {
+    configured: configured, load: load, signIn: signIn, signOut: signOut, kick: kick, statusText: statusText,
+    email: () => (session ? session.email : null),
+    signedIn: () => !!session,
+    setOnChange: (fn) => { onChange = fn; }
+  };
+})();

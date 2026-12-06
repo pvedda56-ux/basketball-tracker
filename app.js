@@ -34,7 +34,7 @@
   const S = {
     view: 'home', teams: [], player: null, settings: null,
     game: null, events: [], games: [], scoreOpen: false,
-    newTeamId: null, saveError: false
+    newTeamId: null, saveError: false, deviceId: null, syncText: ''
   };
 
   /* ---------- helpers ---------- */
@@ -44,6 +44,7 @@
     : 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
   const teamOf = (id) => S.teams.find((t) => t.id === id);
   const on = (key) => S.settings.enabledStats[key] !== false;
+  const mine = (g) => !g.deviceId || g.deviceId === S.deviceId; // scored on this phone?
   const basePeriods = (fmt) => (fmt === 'quarters' ? ['Q1', 'Q2', 'Q3', 'Q4'] : ['H1', 'H2']);
 
   let toastTimer = null;
@@ -102,6 +103,7 @@
     };
     S.events.push(ev);
     DB.put('statEvents', ev).catch(saveFailed);
+    saveGame();
     if (navigator.vibrate) navigator.vibrate(12);
     render(); // the bar at the bottom shows "Last: ..." so no pop-up is needed
     return ev;
@@ -113,6 +115,7 @@
     const ev = S.events[i];
     S.events.splice(i, 1);
     DB.del('statEvents', id).catch(saveFailed);
+    saveGame();
     toast('Removed: ' + describe(ev));
     render();
   }
@@ -154,7 +157,7 @@
       periodFormat: team.periodFormat, periodMinutes: team.periodMinutes, foulLimit: team.foulLimit,
       period: basePeriods(team.periodFormat)[0],
       ourScore: null, theirScore: null, result: null, starter: null, minutes: null,
-      synced: false, updatedAt: now
+      deviceId: S.deviceId, deleted: false, updatedAt: now
     };
     try { await DB.put('games', g); } catch (err) { saveFailed(err); return; }
     S.game = g; S.events = []; S.scoreOpen = false;
@@ -172,7 +175,7 @@
       g.ourScore = t.us; g.theirScore = t.them;
     }
     finishFields(g);
-    saveGame();
+    saveGame().then(() => Sync.kick());
     go('summary');
   }
 
@@ -196,8 +199,9 @@
     S.view = view;
     if (view === 'board') wakeOn(); else wakeOff();
     if (view === 'home') {
-      S.games = (await DB.all('games')).sort((a, b) => b.date - a.date);
+      S.games = (await DB.all('games')).filter((g) => !g.deleted).sort((a, b) => b.date - a.date);
     }
+    if (view === 'home' || view === 'settings') { S.syncText = await Sync.statusText(); Sync.kick(); }
     render();
     window.scrollTo(0, 0);
   }
@@ -217,7 +221,8 @@
   }
 
   function homeView() {
-    const live = S.games.find((g) => g.status === 'live');
+    const live = S.games.find((g) => g.status === 'live' && mine(g));
+    const elsewhere = S.games.filter((g) => g.status === 'live' && !mine(g));
     const done = S.games.filter((g) => g.status === 'final');
     let h = '<header class="bar"><h1>🏀 Stat Tracker</h1>' +
       '<button class="ghost" data-a="settings">Settings</button></header><main>';
@@ -239,6 +244,16 @@
         '<input id="loc" name="location" type="text" enterkeyhint="done">' +
         '<button class="big primary" type="submit">Start Game</button></form></section>';
     }
+    if (elsewhere.length) {
+      h += '<section class="card"><h2>Being scored on another phone</h2>';
+      for (const g of elsewhere) {
+        const t = teamOf(g.teamId);
+        h += '<button class="gamerow" data-a="open" data-view="summary" data-id="' + g.id + '"><span><b>vs ' +
+          esc(g.opponent || 'opponent not entered') + '</b><small>' + esc(dateStr(g.date)) + ' · ' +
+          esc(t ? t.name : '') + '</small></span><span class="muted">in progress ›</span></button>';
+      }
+      h += '</section>';
+    }
     h += '<section class="card"><h2>Finished games</h2>';
     if (!done.length) h += '<p class="muted">No finished games on this phone yet.</p>';
     for (const g of done) {
@@ -249,7 +264,7 @@
         esc(g.opponent || 'opponent not entered') + '</b><small>' + esc(dateStr(g.date)) + ' · ' +
         esc(t ? t.name : '') + '</small></span><span class="muted">' + esc(score) + ' ›</span></button>';
     }
-    h += '</section></main>';
+    h += '</section><p class="muted small syncline" id="syncline">' + esc(S.syncText) + '</p></main>';
     return h;
   }
 
@@ -361,6 +376,7 @@
     let h = '<header class="bar"><button class="ghost" data-a="home">‹ Home</button><h1>Game Summary</h1><span></span></header><main>';
     h += '<section class="card"><p class="muted">' + esc(dateStr(g.date)) + ' · ' + esc(team ? team.name : '') +
       (S.player.name ? ' · ' + esc(S.player.name) : '') + '</p>' +
+      (g.status === 'live' && !mine(g) ? '<p class="foulnote warn">Still being scored on another phone. These numbers update when that phone syncs.</p>' : '') +
       '<label class="label" for="s-opp">Opponent</label><input id="s-opp" data-f="opponent" type="text" value="' + esc(g.opponent) + '" placeholder="Not entered">' +
       '<div class="label">Final score ' + (g.result ? '<span class="result ' + g.result + '">' + g.result + '</span>' : '') + '</div>' +
       '<div class="finalscore"><label>Us<input data-f="ourScore" type="number" inputmode="numeric" min="0" value="' +
@@ -433,6 +449,20 @@
         (t.foulLimit == null ? '' : t.foulLimit) + '" placeholder="No warning"></label>' +
         '<p class="muted small">Changes apply to the next game you start.</p></section>';
     }
+    h += '<section class="card"><h2>Family account</h2><p class="muted small" id="syncline">' + esc(S.syncText) + '</p>';
+    if (Sync.configured && Sync.signedIn()) {
+      h += '<p>Signed in as <b>' + esc(Sync.email()) + '</b></p>' +
+        '<button class="big" data-a="syncnow">Sync now</button>' +
+        '<button class="big dangerbtn" data-a="signout">Sign out on this phone</button>';
+    } else if (Sync.configured) {
+      h += '<form id="signin"><label class="label" for="fe">Family email</label>' +
+        '<input id="fe" name="email" type="email" autocomplete="username" autocapitalize="none">' +
+        '<label class="label" for="fp">Family password</label>' +
+        '<input id="fp" name="password" type="password" autocomplete="current-password">' +
+        '<p class="alertline" id="signinmsg"></p>' +
+        '<button class="big primary" type="submit">Sign in</button></form>';
+    }
+    h += '</section>';
     h += '<section class="card"><h2>What shows on the board</h2>';
     for (const pair of TOGGLE_LIST) {
       h += '<label class="check"><input type="checkbox" data-stat-toggle="' + pair[0] + '"' + (on(pair[0]) ? ' checked' : '') + '>' + pair[1] + '</label>';
@@ -460,7 +490,12 @@
     else if (a === 'end') endGame();
     else if (a === 'home') go('home');
     else if (a === 'settings') go('settings');
-    else if (a === 'open') openGame(el.dataset.id);
+    else if (a === 'open') openGame(el.dataset.id, el.dataset.view);
+    else if (a === 'syncnow') { toast('Syncing…'); Sync.kick(); }
+    else if (a === 'signout') {
+      if (!window.confirm('Sign out on this phone? Games already on this phone stay here.')) return;
+      Sync.signOut().then(() => go('settings'));
+    }
     else if (a === 'pickteam') {
       // keep what was typed while the team buttons redraw
       const f = document.getElementById('newgame');
@@ -470,16 +505,28 @@
       if (keep && f2) { f2.opponent.value = keep.o; f2.location.value = keep.l; }
     }
     else if (a === 'reopen') {
-      S.game.status = 'live'; S.game.endedAt = null; saveGame(); go('board');
+      S.game.status = 'live'; S.game.endedAt = null; S.game.deviceId = S.deviceId; saveGame(); go('board');
     }
     else if (a === 'delgame') {
       if (!window.confirm('Delete this game and all of its taps? This cannot be undone.')) return;
-      DB.deleteGame(S.game.id).then(() => { S.game = null; S.events = []; go('home'); }).catch(saveFailed);
+      // leave a small "deleted" marker so the other phones remove it too
+      const gone = { id: S.game.id, date: S.game.date, status: 'final', deleted: true, deviceId: S.game.deviceId, updatedAt: Date.now() };
+      DB.deleteGame(gone.id).then(() => DB.put('games', gone))
+        .then(() => { S.game = null; S.events = []; go('home'); }).catch(saveFailed);
     }
   });
 
   app.addEventListener('submit', (ev) => {
     if (ev.target.id === 'newgame') { ev.preventDefault(); startGame(ev.target); }
+    if (ev.target.id === 'signin') {
+      ev.preventDefault();
+      const f = ev.target;
+      const msg = document.getElementById('signinmsg');
+      msg.textContent = 'Signing in…';
+      Sync.signIn(f.email.value.trim(), f.password.value)
+        .then(() => go('settings'))
+        .catch((e) => { msg.textContent = 'Could not sign in: ' + ((e && e.message) || 'no connection'); });
+    }
   });
 
   app.addEventListener('change', (ev) => {
@@ -489,7 +536,7 @@
       if (d.f === 'opponent') S.game.opponent = el.value.trim();
       else S.game[d.f] = el.value === '' ? null : Math.max(0, parseInt(el.value, 10) || 0);
       finishFields(S.game);
-      saveGame();
+      saveGame().then(() => Sync.kick());
       render();
     } else if (d.p) {
       S.player[d.p] = el.value.trim(); DB.put('players', S.player).catch(saveFailed);
@@ -516,6 +563,33 @@
     if (c) c.textContent = Stats.clock(Stats.courtMs(S.events, Date.now()));
   }, 1000);
 
+  /* upload a live game about once a minute when there is signal, as a backup */
+  setInterval(() => { if (S.view === 'board') Sync.kick(); }, 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Sync.kick(); });
+
+  /* redraw the Home list without losing what is typed in the Start form */
+  async function refreshHome() {
+    const f = document.getElementById('newgame');
+    const keep = f ? { o: f.opponent.value, l: f.location.value } : null;
+    S.games = (await DB.all('games')).filter((g) => !g.deleted).sort((a, b) => b.date - a.date);
+    render();
+    const f2 = document.getElementById('newgame');
+    if (keep && f2) { f2.opponent.value = keep.o; f2.location.value = keep.l; }
+  }
+
+  Sync.setOnChange(async (res) => {
+    S.syncText = await Sync.statusText();
+    const pulled = res && res.pulled;
+    if (S.view === 'home' && pulled) { await refreshHome(); return; }
+    if (S.view === 'summary' && pulled && S.game) {
+      const g = await DB.get('games', S.game.id);
+      if (!g || g.deleted) { S.game = null; S.events = []; go('home'); return; }
+      if (g.updatedAt !== S.game.updatedAt) { openGame(g.id, 'summary'); return; }
+    }
+    const el = document.getElementById('syncline');
+    if (el) el.textContent = S.syncText;
+  });
+
   /* ---------- start up ---------- */
   async function init() {
     try {
@@ -526,7 +600,11 @@
       S.settings = await DB.get('meta', 'settings');
       S.settings.enabledStats = Object.assign({}, DB.DEFAULT_SETTINGS.enabledStats, S.settings.enabledStats);
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-      const live = await DB.byIndex('games', 'status', 'live');
+      let dev = await DB.get('meta', 'device');
+      if (!dev) { dev = { key: 'device', id: uid() }; await DB.put('meta', dev); }
+      S.deviceId = dev.id;
+      await Sync.load();
+      const live = (await DB.byIndex('games', 'status', 'live')).filter((g) => !g.deleted && mine(g));
       if (live.length) await openGame(live.sort((a, b) => b.startedAt - a.startedAt)[0].id, 'board');
       else await go('home');
     } catch (err) {
