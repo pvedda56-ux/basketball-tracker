@@ -21,7 +21,7 @@
   let session = null;
   let busy = false;
   let again = false;
-  const state = { lastAt: null, error: null };
+  const state = { lastAt: null, error: null, profileError: null };
   let onChange = function () {};
 
   async function load() {
@@ -135,7 +135,46 @@
     await DB.put('games', g);
   }
 
+  /* ---------- player and team settings (name, jersey numbers, team names, format) ---------- */
+  const TEAM_DEFAULT_NAMES = { travel: 'City Travel', aau: 'AAU' };
+  function edited(item) {
+    const r = item.rec;
+    if (item.store === 'players') {
+      return !!(r.name || r.positions || Object.keys(r.jerseys || {}).some((k) => r.jerseys[k]));
+    }
+    return r.name !== TEAM_DEFAULT_NAMES[r.id] || !!r.season || r.periodFormat !== 'halves' ||
+      r.periodMinutes != null || r.foulLimit !== 5;
+  }
+  async function syncProfile() {
+    const remote = await rest('GET', 'profiles?select=key,data,updated_at');
+    const byKey = {};
+    for (const r of remote) byKey[r.key] = r;
+    const items = [];
+    const player = (await DB.all('players'))[0];
+    if (player) items.push({ key: 'player', store: 'players', rec: player });
+    for (const t of await DB.all('teams')) items.push({ key: 'team:' + t.id, store: 'teams', rec: t });
+    let pulled = 0;
+    for (const it of items) {
+      // filled in before settings were shared: give it a low stamp so it uploads once
+      if (!it.rec.updatedAt && edited(it)) { it.rec.updatedAt = 1; await DB.put(it.store, it.rec); }
+      const mineAt = it.rec.updatedAt || 0;
+      const r = byKey[it.key];
+      const theirsAt = r ? Number(r.updated_at) : 0;
+      if (mineAt > theirsAt) {
+        await rest('POST', 'profiles?on_conflict=owner_id,key',
+          [{ key: it.key, data: it.rec, updated_at: mineAt }], 'resolution=merge-duplicates');
+      } else if (theirsAt > mineAt) {
+        await DB.put(it.store, Object.assign({}, r.data, { id: it.rec.id, updatedAt: theirsAt }));
+        pulled++;
+      }
+    }
+    return pulled;
+  }
+
   async function run() {
+    let profilePulled = 0;
+    try { profilePulled = await syncProfile(); state.profileError = null; }
+    catch (e) { console.error(e); state.profileError = (e && e.message) || 'unknown problem'; }
     const remote = await rest('GET', 'games?select=*');
     const remoteById = {};
     for (const r of remote) remoteById[r.id] = r;
@@ -152,7 +191,7 @@
       if (!g || Number(r.updated_at) > g.updatedAt) { await pullGame(r); pulled++; }
       else if (g.syncedAt !== g.updatedAt && Number(r.updated_at) === g.updatedAt) { g.syncedAt = g.updatedAt; await DB.put('games', g); }
     }
-    return { pushed: pushed, pulled: pulled };
+    return { pushed: pushed, pulled: pulled, profilePulled: profilePulled };
   }
 
   /* Ask for a sync. Safe to call often; only one runs at a time. */
@@ -188,6 +227,7 @@
     if (state.error) return 'SYNC FAILED: ' + state.error + '. ' + wait + 'Games are still safe on this phone.';
     if (navigator.onLine === false) return 'No connection. ' + wait + 'Will sync when there is signal.';
     if (waiting) return wait;
+    if (state.profileError) return 'Games synced, but names and team settings did NOT: ' + state.profileError;
     if (!state.lastAt) return 'Signed in. Not synced yet.';
     return 'Synced with the family account at ' +
       new Date(state.lastAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.';

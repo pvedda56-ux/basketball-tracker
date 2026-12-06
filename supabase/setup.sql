@@ -58,3 +58,17 @@ create policy "own games only" on public.stat_events
 -- People who are not signed in get nothing.
 grant select, insert, update, delete on public.games to authenticated;
 grant select, insert, update, delete on public.stat_events to authenticated;
+
+-- Player and team settings (name, jersey numbers, team names, game format), shared across a family's devices.
+create table if not exists public.profiles (
+  owner_id   uuid not null default auth.uid(),
+  key        text not null,
+  data       jsonb not null,
+  updated_at bigint not null,
+  primary key (owner_id, key)
+);
+alter table public.profiles enable row level security;
+drop policy if exists "own settings only" on public.profiles;
+create policy "own settings only" on public.profiles
+  for all to authenticated using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+grant select, insert, update, delete on public.profiles to authenticated;

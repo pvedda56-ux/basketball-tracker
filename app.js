@@ -539,16 +539,19 @@
       saveGame().then(() => Sync.kick());
       render();
     } else if (d.p) {
-      S.player[d.p] = el.value.trim(); DB.put('players', S.player).catch(saveFailed);
+      S.player[d.p] = el.value.trim(); S.player.updatedAt = Date.now();
+      DB.put('players', S.player).then(() => Sync.kick()).catch(saveFailed);
     } else if (d.jersey) {
       S.player.jerseys = S.player.jerseys || {};
-      S.player.jerseys[d.jersey] = el.value.trim(); DB.put('players', S.player).catch(saveFailed);
+      S.player.jerseys[d.jersey] = el.value.trim(); S.player.updatedAt = Date.now();
+      DB.put('players', S.player).then(() => Sync.kick()).catch(saveFailed);
     } else if (d.t) {
       const t = teamOf(d.t);
       if (d.k === 'periodMinutes' || d.k === 'foulLimit') t[d.k] = el.value === '' ? null : Math.max(1, parseInt(el.value, 10) || 1);
       else if (d.k === 'name') t.name = el.value.trim() || t.type;
       else t[d.k] = el.value.trim();
-      DB.put('teams', t).catch(saveFailed);
+      t.updatedAt = Date.now();
+      DB.put('teams', t).then(() => Sync.kick()).catch(saveFailed);
     } else if (d.statToggle) {
       S.settings.enabledStats[d.statToggle] = el.checked; DB.put('meta', S.settings).catch(saveFailed);
     } else if (d.set) {
@@ -580,6 +583,13 @@
   Sync.setOnChange(async (res) => {
     S.syncText = await Sync.statusText();
     const pulled = res && res.pulled;
+    if (res && res.profilePulled) { // names / team settings arrived from another device
+      S.teams = (await DB.all('teams')).sort((a, b) => (a.order || 0) - (b.order || 0));
+      S.player = (await DB.all('players'))[0];
+      if (S.view === 'home') { await refreshHome(); return; }
+      render();
+      return;
+    }
     if (S.view === 'home' && pulled) { await refreshHome(); return; }
     if (S.view === 'summary' && pulled && S.game) {
       const g = await DB.get('games', S.game.id);
