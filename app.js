@@ -1,0 +1,543 @@
+/* Screens: Home (start a game), Board (live tracker), Summary, Settings. */
+(function () {
+  'use strict';
+
+  const app = document.getElementById('app');
+  const toastEl = document.getElementById('toast');
+
+  const SHOTS = [
+    { key: '2pt', label: '2-PT', short: '2' },
+    { key: '3pt', label: '3-PT', short: '3' },
+    { key: 'ft', label: 'Free throw', short: 'FT' }
+  ];
+  const GROUPS = [
+    { title: 'Rebounds', stats: [
+      { key: 'oreb', label: 'Off. rebound', btn: 'OFF REB' },
+      { key: 'dreb', label: 'Def. rebound', btn: 'DEF REB' } ] },
+    { title: 'Playmaking / Defense', stats: [
+      { key: 'ast', label: 'Assist', btn: 'ASSIST' },
+      { key: 'stl', label: 'Steal', btn: 'STEAL' },
+      { key: 'blk', label: 'Block', btn: 'BLOCK' },
+      { key: 'defl', label: 'Deflection', btn: 'DEFLECT' },
+      { key: 'charge', label: 'Charge taken', btn: 'CHARGE' } ] },
+    { title: 'Fouls / Turnovers', stats: [
+      { key: 'foul', label: 'Foul', btn: 'FOUL' },
+      { key: 'to', label: 'Turnover', btn: 'TURNOVER' } ] }
+  ];
+  const TOGGLE_LIST = [
+    ['2pt', '2-pt shots'], ['3pt', '3-pt shots'], ['ft', 'Free throws'],
+    ['oreb', 'Offensive rebounds'], ['dreb', 'Defensive rebounds'], ['ast', 'Assists'],
+    ['stl', 'Steals'], ['blk', 'Blocks'], ['defl', 'Deflections'], ['charge', 'Charges taken'],
+    ['foul', 'Fouls'], ['to', 'Turnovers']
+  ];
+
+  const S = {
+    view: 'home', teams: [], player: null, settings: null,
+    game: null, events: [], games: [], scoreOpen: false,
+    newTeamId: null, saveError: false
+  };
+
+  /* ---------- helpers ---------- */
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+    : 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  const teamOf = (id) => S.teams.find((t) => t.id === id);
+  const on = (key) => S.settings.enabledStats[key] !== false;
+  const basePeriods = (fmt) => (fmt === 'quarters' ? ['Q1', 'Q2', 'Q3', 'Q4'] : ['H1', 'H2']);
+
+  let toastTimer = null;
+  function toast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1400);
+  }
+
+  function describe(e) {
+    if (e.stat === 'court') return e.value === 'in' ? 'Checked IN' : 'Checked OUT';
+    if (e.stat === 'score_us') return 'Teammates +' + e.value;
+    if (e.stat === 'score_them') return 'Opponent +' + e.value;
+    const shot = SHOTS.find((s) => s.key === e.stat);
+    if (shot) return shot.label + (e.value === 'made' ? ' MADE' : ' missed');
+    for (const g of GROUPS) {
+      const st = g.stats.find((x) => x.key === e.stat);
+      if (st) return st.label;
+    }
+    return e.stat;
+  }
+  const timeOfDay = (ts) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const dateStr = (ts) => new Date(ts).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+
+  /* ---------- keep the screen awake during a live game ---------- */
+  let wakeLock = null;
+  async function wakeOn() {
+    if (!('wakeLock' in navigator) || wakeLock) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (err) { wakeLock = null; }
+  }
+  function wakeOff() { if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; } }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && S.view === 'board') wakeOn();
+  });
+
+  /* ---------- saving ---------- */
+  function saveFailed(err) {
+    console.error(err);
+    S.saveError = true;
+    render();
+  }
+  function saveGame() {
+    S.game.updatedAt = Date.now();
+    return DB.put('games', S.game).catch(saveFailed);
+  }
+
+  function record(stat, value, quiet) {
+    const g = S.game;
+    const ev = {
+      id: uid(), gameId: g.id, playerId: g.playerId, stat: stat, value: value,
+      period: g.period, ts: Date.now()
+    };
+    S.events.push(ev);
+    DB.put('statEvents', ev).catch(saveFailed);
+    if (navigator.vibrate) navigator.vibrate(12);
+    render(); // the bar at the bottom shows "Last: ..." so no pop-up is needed
+    return ev;
+  }
+
+  function removeEvent(id) {
+    const i = S.events.findIndex((e) => e.id === id);
+    if (i === -1) return;
+    const ev = S.events[i];
+    S.events.splice(i, 1);
+    DB.del('statEvents', id).catch(saveFailed);
+    toast('Removed: ' + describe(ev));
+    render();
+  }
+
+  /* ---------- periods ---------- */
+  function shiftPeriod(dir) {
+    const g = S.game;
+    const base = basePeriods(g.periodFormat);
+    let next;
+    const i = base.indexOf(g.period);
+    if (i !== -1) {
+      if (dir > 0) next = i < base.length - 1 ? base[i + 1] : 'OT1';
+      else next = i > 0 ? base[i - 1] : null;
+    } else {
+      const n = parseInt(g.period.replace('OT', ''), 10) || 1;
+      if (dir > 0) next = 'OT' + (n + 1);
+      else next = n > 1 ? 'OT' + (n - 1) : base[base.length - 1];
+    }
+    if (!next) return;
+    // Stop his court clock at the break so halftime isn't counted as minutes.
+    const wasIn = Stats.onCourt(S.events);
+    if (wasIn) record('court', 'out', true);
+    g.period = next;
+    saveGame();
+    toast(next + (wasIn ? ' — clock stopped, tap IN when he is back on' : ''));
+    render();
+  }
+
+  /* ---------- game start / end ---------- */
+  async function startGame(form) {
+    const team = teamOf(S.newTeamId);
+    if (!team) { toast('Pick a team first'); return; }
+    const now = Date.now();
+    const g = {
+      id: uid(), playerId: S.player.id, teamId: team.id,
+      season: team.season || '',
+      opponent: form.opponent.value.trim(), location: form.location.value.trim(),
+      date: now, startedAt: now, endedAt: null, status: 'live',
+      periodFormat: team.periodFormat, periodMinutes: team.periodMinutes, foulLimit: team.foulLimit,
+      period: basePeriods(team.periodFormat)[0],
+      ourScore: null, theirScore: null, result: null, starter: null, minutes: null,
+      synced: false, updatedAt: now
+    };
+    try { await DB.put('games', g); } catch (err) { saveFailed(err); return; }
+    S.game = g; S.events = []; S.scoreOpen = false;
+    go('board');
+  }
+
+  function endGame() {
+    if (!window.confirm('End this game and see the summary?')) return;
+    const g = S.game;
+    if (Stats.onCourt(S.events)) record('court', 'out', true);
+    const t = Stats.totals(S.events);
+    g.status = 'final';
+    g.endedAt = Date.now();
+    if (t.hasScore && g.ourScore == null && g.theirScore == null) {
+      g.ourScore = t.us; g.theirScore = t.them;
+    }
+    finishFields(g);
+    saveGame();
+    go('summary');
+  }
+
+  function finishFields(g) {
+    g.minutes = Math.round(Stats.courtMs(S.events, g.endedAt || Date.now()) / 6000) / 10;
+    if (g.ourScore != null && g.theirScore != null) {
+      g.result = g.ourScore > g.theirScore ? 'W' : g.ourScore < g.theirScore ? 'L' : 'T';
+    } else g.result = null;
+  }
+
+  async function openGame(id, view) {
+    const g = await DB.get('games', id);
+    if (!g) return;
+    const evs = await DB.byIndex('statEvents', 'gameId', id);
+    evs.sort((a, b) => a.ts - b.ts);
+    S.game = g; S.events = evs;
+    go(view || (g.status === 'live' ? 'board' : 'summary'));
+  }
+
+  async function go(view) {
+    S.view = view;
+    if (view === 'board') wakeOn(); else wakeOff();
+    if (view === 'home') {
+      S.games = (await DB.all('games')).sort((a, b) => b.date - a.date);
+    }
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  /* ---------- screens ---------- */
+  function render() {
+    let html = '';
+    if (S.saveError) {
+      html += '<div class="alert">A tap did NOT save to this phone. Storage may be full or blocked. ' +
+        'Write down the last stat and reload the page.</div>';
+    }
+    if (S.view === 'board') html += boardView();
+    else if (S.view === 'summary') html += summaryView();
+    else if (S.view === 'settings') html += settingsView();
+    else html += homeView();
+    app.innerHTML = html;
+  }
+
+  function homeView() {
+    const live = S.games.find((g) => g.status === 'live');
+    const done = S.games.filter((g) => g.status === 'final');
+    let h = '<header class="bar"><h1>🏀 Stat Tracker</h1>' +
+      '<button class="ghost" data-a="settings">Settings</button></header><main>';
+    if (live) {
+      const t = teamOf(live.teamId);
+      h += '<section class="card"><h2>Game in progress</h2><p class="muted">' +
+        esc(t ? t.name : '') + ' vs ' + esc(live.opponent || 'opponent not entered') + ' · ' + esc(dateStr(live.date)) +
+        '</p><button class="big primary" data-a="open" data-id="' + live.id + '">Resume game</button></section>';
+    } else {
+      h += '<section class="card"><h2>Start a game</h2><form id="newgame" autocomplete="off">' +
+        '<div class="label">Team</div><div class="seg">';
+      for (const t of S.teams) {
+        h += '<button type="button" class="' + (S.newTeamId === t.id ? 'sel' : '') + '" data-a="pickteam" data-id="' +
+          t.id + '">' + esc(t.name) + '</button>';
+      }
+      h += '</div><label class="label" for="opp">Opponent</label>' +
+        '<input id="opp" name="opponent" type="text" placeholder="Who are they playing?" enterkeyhint="done">' +
+        '<label class="label" for="loc">Location / tournament (optional)</label>' +
+        '<input id="loc" name="location" type="text" enterkeyhint="done">' +
+        '<button class="big primary" type="submit">Start Game</button></form></section>';
+    }
+    h += '<section class="card"><h2>Finished games</h2>';
+    if (!done.length) h += '<p class="muted">No finished games on this phone yet.</p>';
+    for (const g of done) {
+      const t = teamOf(g.teamId);
+      const score = (g.ourScore != null && g.theirScore != null)
+        ? (g.result ? g.result + ' ' : '') + g.ourScore + '–' + g.theirScore : 'score not entered';
+      h += '<button class="gamerow" data-a="open" data-id="' + g.id + '"><span><b>vs ' +
+        esc(g.opponent || 'opponent not entered') + '</b><small>' + esc(dateStr(g.date)) + ' · ' +
+        esc(t ? t.name : '') + '</small></span><span class="muted">' + esc(score) + ' ›</span></button>';
+    }
+    h += '</section></main>';
+    return h;
+  }
+
+  function countBtn(st, count, cls) {
+    return '<button class="tap ' + (cls || '') + '" data-a="stat" data-stat="' + st.key + '">' +
+      '<span>' + st.btn + '</span><b>' + count + '</b></button>';
+  }
+
+  function boardView() {
+    const g = S.game;
+    const team = teamOf(g.teamId);
+    const t = Stats.totals(S.events);
+    const inNow = Stats.onCourt(S.events);
+    const limit = g.foulLimit;
+
+    let h = '<header class="top"><div class="toprow">' +
+      '<button class="ghost" data-a="home" aria-label="Home">‹ Home</button>' +
+      '<div class="matchup"><b>vs ' + esc(g.opponent || 'opponent not entered') + '</b><small>' +
+      esc(team ? team.name : '') + '</small></div>' +
+      '<div class="pts"><b>' + t.pts + '</b><small>PTS</small></div></div>' +
+      '<div class="toprow ctl">' +
+      '<div class="period"><button data-a="pprev" aria-label="Previous period">‹</button><span>' + esc(g.period) +
+      '</span><button data-a="pnext" aria-label="Next period">›</button></div>';
+    if (S.settings.trackScore) {
+      h += '<button class="scorebtn" data-a="togglescore"><small>US</small> ' + t.us + ' – ' + t.them +
+        ' <small>THEM</small></button>';
+    }
+    if (S.settings.trackMinutes) {
+      h += '<button class="court ' + (inNow ? 'in' : '') + '" data-a="court"><small>' + (inNow ? 'ON COURT' : 'ON BENCH') +
+        '</small><span id="clock">' + Stats.clock(Stats.courtMs(S.events, Date.now())) + '</span></button>';
+    }
+    h += '</div>';
+    if (S.settings.trackScore && S.scoreOpen) {
+      h += '<div class="scorepanel"><div><span>Teammates scored</span>' +
+        [1, 2, 3].map((n) => '<button data-a="score" data-side="score_us" data-n="' + n + '">+' + n + '</button>').join('') +
+        '</div><div><span>Opponent scored</span>' +
+        [1, 2, 3].map((n) => '<button data-a="score" data-side="score_them" data-n="' + n + '">+' + n + '</button>').join('') +
+        '</div><p class="muted">His own made shots are added to US automatically.</p></div>';
+    }
+    h += '</header><main class="board">';
+
+    h += '<div class="line">FG ' + t.fgm + '/' + t.fga + ' ' + Stats.pct(t.fgm, t.fga) +
+      ' · 3P ' + t.p3m + '/' + t.p3a + ' · FT ' + t.ftm + '/' + t.fta +
+      ' · REB ' + t.reb + ' · AST ' + t.ast + ' · PF ' + t.foul + '</div>';
+
+    const shots = SHOTS.filter((s) => on(s.key));
+    if (shots.length) {
+      h += '<h3>Scoring</h3>';
+      for (const s of shots) {
+        const made = s.key === '2pt' ? t.p2m : s.key === '3pt' ? t.p3m : t.ftm;
+        const att = s.key === '2pt' ? t.p2a : s.key === '3pt' ? t.p3a : t.fta;
+        h += '<div class="shotrow"><button class="tap made" data-a="shot" data-stat="' + s.key + '" data-v="made">' +
+          '<span>' + s.short + ' MADE</span><b>' + made + '</b></button>' +
+          '<button class="tap miss" data-a="shot" data-stat="' + s.key + '" data-v="miss">' +
+          '<span>' + s.short + ' MISS</span><b>' + (att - made) + '</b></button></div>';
+      }
+    }
+    for (const grp of GROUPS) {
+      const list = grp.stats.filter((s) => on(s.key));
+      if (!list.length) continue;
+      h += '<h3>' + grp.title + '</h3><div class="grid">';
+      for (const st of list) {
+        let cls = '';
+        if (st.key === 'foul' && limit) {
+          if (t.foul >= limit) cls = 'danger'; else if (t.foul === limit - 1) cls = 'warn';
+        }
+        h += countBtn(st, t[st.key], cls);
+      }
+      h += '</div>';
+      if (grp.title.indexOf('Fouls') === 0 && on('foul') && limit) {
+        if (t.foul >= limit) h += '<div class="foulnote danger">' + t.foul + ' fouls — FOULED OUT (limit ' + limit + ')</div>';
+        else if (t.foul === limit - 1) h += '<div class="foulnote warn">' + t.foul + ' fouls — one more and he is out</div>';
+      }
+    }
+
+    const recent = S.events.slice(-10).reverse();
+    h += '<h3>Last 10 actions</h3><div class="recent">';
+    if (!recent.length) h += '<p class="muted">Nothing tapped yet.</p>';
+    for (const e of recent) {
+      h += '<div class="ev"><span><b>' + esc(describe(e)) + '</b><small>' + esc(e.period) + ' · ' + esc(timeOfDay(e.ts)) +
+        '</small></span><button data-a="delev" data-id="' + e.id + '" aria-label="Delete this action">✕</button></div>';
+    }
+    h += '</div>';
+    if (!('wakeLock' in navigator)) {
+      h += '<p class="muted small">This browser can\'t keep the screen awake. Set the phone\'s Auto-Lock to Never during games.</p>';
+    }
+    h += '<button class="big endgame" data-a="end">End Game</button></main>';
+
+    const last = S.events[S.events.length - 1];
+    h += '<footer class="undobar"><button data-a="undo" ' + (last ? '' : 'disabled') + '>↶ UNDO</button>' +
+      '<span>' + (last ? 'Last: ' + esc(describe(last)) : 'No actions yet') + '</span></footer>';
+    return h;
+  }
+
+  function tile(label, value) {
+    return '<div class="tile"><b>' + esc(value) + '</b><small>' + label + '</small></div>';
+  }
+  function row(label, value) {
+    return '<tr><td>' + label + '</td><td>' + esc(value) + '</td></tr>';
+  }
+
+  function summaryView() {
+    const g = S.game;
+    const team = teamOf(g.teamId);
+    const t = Stats.totals(S.events);
+    const ms = Stats.courtMs(S.events, g.endedAt || Date.now());
+    const hadClock = S.events.some((e) => e.stat === 'court');
+
+    let h = '<header class="bar"><button class="ghost" data-a="home">‹ Home</button><h1>Game Summary</h1><span></span></header><main>';
+    h += '<section class="card"><p class="muted">' + esc(dateStr(g.date)) + ' · ' + esc(team ? team.name : '') +
+      (S.player.name ? ' · ' + esc(S.player.name) : '') + '</p>' +
+      '<label class="label" for="s-opp">Opponent</label><input id="s-opp" data-f="opponent" type="text" value="' + esc(g.opponent) + '" placeholder="Not entered">' +
+      '<div class="label">Final score ' + (g.result ? '<span class="result ' + g.result + '">' + g.result + '</span>' : '') + '</div>' +
+      '<div class="finalscore"><label>Us<input data-f="ourScore" type="number" inputmode="numeric" min="0" value="' +
+      (g.ourScore == null ? '' : g.ourScore) + '" placeholder="—"></label>' +
+      '<label>Them<input data-f="theirScore" type="number" inputmode="numeric" min="0" value="' +
+      (g.theirScore == null ? '' : g.theirScore) + '" placeholder="—"></label></div>' +
+      (g.ourScore == null || g.theirScore == null ? '<p class="muted small">Final score not entered. Type it in above.</p>' : '') +
+      '</section>';
+
+    h += '<section class="tiles">' + tile('POINTS', t.pts) + tile('REBOUNDS', t.reb) + tile('ASSISTS', t.ast) +
+      tile('GAME SCORE', (Math.round(t.gameScore * 10) / 10).toFixed(1)) + '</section>';
+
+    h += '<section class="card"><h2>Shooting</h2><table class="stat"><tr><th></th><th>Made–Att</th><th>%</th></tr>' +
+      '<tr><td>Field goals (2s + 3s)</td><td>' + t.fgm + '–' + t.fga + '</td><td>' + Stats.pct(t.fgm, t.fga) + '</td></tr>' +
+      '<tr><td>2-pointers</td><td>' + t.p2m + '–' + t.p2a + '</td><td>' + Stats.pct(t.p2m, t.p2a) + '</td></tr>' +
+      '<tr><td>3-pointers</td><td>' + t.p3m + '–' + t.p3a + '</td><td>' + Stats.pct(t.p3m, t.p3a) + '</td></tr>' +
+      '<tr><td>Free throws</td><td>' + t.ftm + '–' + t.fta + '</td><td>' + Stats.pct(t.ftm, t.fta) + '</td></tr>' +
+      '<tr><td>Effective FG%</td><td></td><td>' + Stats.efg(t) + '</td></tr></table></section>';
+
+    h += '<section class="card"><h2>Everything else</h2><table class="stat two">' +
+      row('Offensive rebounds', t.oreb) + row('Defensive rebounds', t.dreb) + row('Total rebounds', t.reb) +
+      row('Assists', t.ast) + row('Turnovers', t.to) + row('Assist-to-turnover', Stats.astTo(t)) +
+      row('Steals', t.stl) + row('Blocks', t.blk) + row('Deflections', t.defl) + row('Charges taken', t.charge) +
+      row('Fouls', t.foul + (g.foulLimit && t.foul >= g.foulLimit ? ' (fouled out)' : '')) +
+      row('Time on court', hadClock ? Stats.clock(ms) + ' (real-time clock)' : 'Not tracked') +
+      '</table></section>';
+
+    const per = Stats.byPeriod(S.events, basePeriods(g.periodFormat));
+    h += '<section class="card"><h2>By period</h2><div class="scroll"><table class="stat per"><tr><th></th>' +
+      per.map((p) => '<th>' + esc(p.period) + '</th>').join('') + '<th>Total</th></tr>';
+    const lines = [
+      ['PTS', (x) => x.pts], ['FG', (x) => x.fgm + '–' + x.fga], ['3P', (x) => x.p3m + '–' + x.p3a],
+      ['FT', (x) => x.ftm + '–' + x.fta], ['REB', (x) => x.reb], ['AST', (x) => x.ast],
+      ['STL', (x) => x.stl], ['BLK', (x) => x.blk], ['TO', (x) => x.to], ['PF', (x) => x.foul]
+    ];
+    for (const ln of lines) {
+      h += '<tr><td>' + ln[0] + '</td>' + per.map((p) => '<td>' + ln[1](p.totals) + '</td>').join('') +
+        '<td><b>' + ln[1](t) + '</b></td></tr>';
+    }
+    h += '</table></div></section>';
+
+    h += '<p class="muted small">Game score is the Hollinger formula: points, rebounds, assists, steals and blocks add; ' +
+      'missed shots, fouls and turnovers subtract. ' + S.events.length + ' taps saved on this phone.</p>';
+    h += '<button class="big primary" data-a="home">Done</button>' +
+      '<button class="big" data-a="reopen">Back to live game (fix or keep tracking)</button>' +
+      '<button class="big dangerbtn" data-a="delgame">Delete this game</button></main>';
+    return h;
+  }
+
+  function settingsView() {
+    const p = S.player;
+    let h = '<header class="bar"><button class="ghost" data-a="home">‹ Home</button><h1>Settings</h1><span></span></header><main>';
+    h += '<section class="card"><h2>Player</h2><label class="label" for="pn">Name</label>' +
+      '<input id="pn" data-p="name" type="text" value="' + esc(p.name) + '" placeholder="Not entered">';
+    for (const t of S.teams) {
+      h += '<label class="label">Jersey # — ' + esc(t.name) + '<input data-jersey="' + t.id + '" type="text" inputmode="numeric" value="' +
+        esc((p.jerseys || {})[t.id] || '') + '" placeholder="Not entered"></label>';
+    }
+    h += '</section>';
+    for (const t of S.teams) {
+      h += '<section class="card"><h2>Team: ' + esc(t.name) + '</h2>' +
+        '<label class="label">Team name<input data-t="' + t.id + '" data-k="name" type="text" value="' + esc(t.name) + '"></label>' +
+        '<label class="label">Season<input data-t="' + t.id + '" data-k="season" type="text" value="' + esc(t.season) + '" placeholder="Not entered"></label>' +
+        '<label class="label">Game format<select data-t="' + t.id + '" data-k="periodFormat">' +
+        '<option value="halves"' + (t.periodFormat === 'halves' ? ' selected' : '') + '>2 halves</option>' +
+        '<option value="quarters"' + (t.periodFormat === 'quarters' ? ' selected' : '') + '>4 quarters</option></select></label>' +
+        '<label class="label">Minutes per period<input data-t="' + t.id + '" data-k="periodMinutes" type="number" inputmode="numeric" min="1" value="' +
+        (t.periodMinutes == null ? '' : t.periodMinutes) + '" placeholder="Not entered"></label>' +
+        '<label class="label">Foul-out limit<input data-t="' + t.id + '" data-k="foulLimit" type="number" inputmode="numeric" min="1" value="' +
+        (t.foulLimit == null ? '' : t.foulLimit) + '" placeholder="No warning"></label>' +
+        '<p class="muted small">Changes apply to the next game you start.</p></section>';
+    }
+    h += '<section class="card"><h2>What shows on the board</h2>';
+    for (const pair of TOGGLE_LIST) {
+      h += '<label class="check"><input type="checkbox" data-stat-toggle="' + pair[0] + '"' + (on(pair[0]) ? ' checked' : '') + '>' + pair[1] + '</label>';
+    }
+    h += '<label class="check"><input type="checkbox" data-set="trackMinutes"' + (S.settings.trackMinutes ? ' checked' : '') + '>Time on court (IN / OUT clock)</label>' +
+      '<label class="check"><input type="checkbox" data-set="trackScore"' + (S.settings.trackScore ? ' checked' : '') + '>Team score</label>' +
+      '<p class="muted small">Points are always calculated from made shots.</p></section></main>';
+    return h;
+  }
+
+  /* ---------- taps ---------- */
+  app.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-a]');
+    if (!el) return;
+    const a = el.dataset.a;
+    if (a === 'shot') record(el.dataset.stat, el.dataset.v);
+    else if (a === 'stat') record(el.dataset.stat, 1);
+    else if (a === 'score') record(el.dataset.side, Number(el.dataset.n));
+    else if (a === 'court') record('court', Stats.onCourt(S.events) ? 'out' : 'in');
+    else if (a === 'undo') { const last = S.events[S.events.length - 1]; if (last) removeEvent(last.id); }
+    else if (a === 'delev') removeEvent(el.dataset.id);
+    else if (a === 'pnext') shiftPeriod(1);
+    else if (a === 'pprev') shiftPeriod(-1);
+    else if (a === 'togglescore') { S.scoreOpen = !S.scoreOpen; render(); }
+    else if (a === 'end') endGame();
+    else if (a === 'home') go('home');
+    else if (a === 'settings') go('settings');
+    else if (a === 'open') openGame(el.dataset.id);
+    else if (a === 'pickteam') {
+      // keep what was typed while the team buttons redraw
+      const f = document.getElementById('newgame');
+      const keep = f ? { o: f.opponent.value, l: f.location.value } : null;
+      S.newTeamId = el.dataset.id; render();
+      const f2 = document.getElementById('newgame');
+      if (keep && f2) { f2.opponent.value = keep.o; f2.location.value = keep.l; }
+    }
+    else if (a === 'reopen') {
+      S.game.status = 'live'; S.game.endedAt = null; saveGame(); go('board');
+    }
+    else if (a === 'delgame') {
+      if (!window.confirm('Delete this game and all of its taps? This cannot be undone.')) return;
+      DB.deleteGame(S.game.id).then(() => { S.game = null; S.events = []; go('home'); }).catch(saveFailed);
+    }
+  });
+
+  app.addEventListener('submit', (ev) => {
+    if (ev.target.id === 'newgame') { ev.preventDefault(); startGame(ev.target); }
+  });
+
+  app.addEventListener('change', (ev) => {
+    const el = ev.target;
+    const d = el.dataset;
+    if (d.f && S.game) { // summary fields
+      if (d.f === 'opponent') S.game.opponent = el.value.trim();
+      else S.game[d.f] = el.value === '' ? null : Math.max(0, parseInt(el.value, 10) || 0);
+      finishFields(S.game);
+      saveGame();
+      render();
+    } else if (d.p) {
+      S.player[d.p] = el.value.trim(); DB.put('players', S.player).catch(saveFailed);
+    } else if (d.jersey) {
+      S.player.jerseys = S.player.jerseys || {};
+      S.player.jerseys[d.jersey] = el.value.trim(); DB.put('players', S.player).catch(saveFailed);
+    } else if (d.t) {
+      const t = teamOf(d.t);
+      if (d.k === 'periodMinutes' || d.k === 'foulLimit') t[d.k] = el.value === '' ? null : Math.max(1, parseInt(el.value, 10) || 1);
+      else if (d.k === 'name') t.name = el.value.trim() || t.type;
+      else t[d.k] = el.value.trim();
+      DB.put('teams', t).catch(saveFailed);
+    } else if (d.statToggle) {
+      S.settings.enabledStats[d.statToggle] = el.checked; DB.put('meta', S.settings).catch(saveFailed);
+    } else if (d.set) {
+      S.settings[d.set] = el.checked; DB.put('meta', S.settings).catch(saveFailed);
+    }
+  });
+
+  /* tick the on-court clock once a second without redrawing the board */
+  setInterval(() => {
+    if (S.view !== 'board') return;
+    const c = document.getElementById('clock');
+    if (c) c.textContent = Stats.clock(Stats.courtMs(S.events, Date.now()));
+  }, 1000);
+
+  /* ---------- start up ---------- */
+  async function init() {
+    try {
+      await DB.open();
+      await DB.seed();
+      S.teams = (await DB.all('teams')).sort((a, b) => (a.order || 0) - (b.order || 0));
+      S.player = (await DB.all('players'))[0];
+      S.settings = await DB.get('meta', 'settings');
+      S.settings.enabledStats = Object.assign({}, DB.DEFAULT_SETTINGS.enabledStats, S.settings.enabledStats);
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+      const live = await DB.byIndex('games', 'status', 'live');
+      if (live.length) await openGame(live.sort((a, b) => b.startedAt - a.startedAt)[0].id, 'board');
+      else await go('home');
+    } catch (err) {
+      console.error(err);
+      app.innerHTML = '<div class="alert">Could not open this phone\'s storage, so nothing can be saved. ' +
+        'If you are in Private Browsing, switch it off and reload.</div>';
+    }
+  }
+  init();
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+  }
+})();
