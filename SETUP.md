@@ -12,6 +12,8 @@ shared family database so every phone sees the same games.
    Turn **OFF** "Allow new users to sign up". This matters: it keeps strangers from making their own login.
 4. Open **Authentication > Users**, choose **Add user**, and create the one family login
    (an email and a password the family will share). Tick "Auto confirm user".
+   To add another family later (a nephew, a teammate), add one more user here with its own
+   email and password. Each login only ever sees the games it created.
 5. Open **Project Settings > API** (or the **Connect** button) and copy two things:
    - the **Project URL**
    - the **publishable** key (older projects call it the **anon** key)

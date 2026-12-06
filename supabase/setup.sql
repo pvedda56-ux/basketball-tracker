@@ -1,9 +1,11 @@
 -- Basketball Stat Tracker: shared family database.
 -- Paste this whole file into Supabase > SQL Editor > New query, then press Run. Run it once.
--- It creates two tables and locks them so ONLY a signed-in account can read or change them.
+-- It creates two tables and locks them so each login can ONLY see and change its own games.
+-- One login per family: a second family (its own login) never sees the first family's games.
 
 create table if not exists public.games (
   id             text primary key,
+  owner_id       uuid not null default auth.uid(),  -- the login that created it
   player_id      text,
   team_id        text,
   season         text,
@@ -29,6 +31,7 @@ create table if not exists public.games (
 
 create table if not exists public.stat_events (
   id         text primary key,
+  owner_id   uuid not null default auth.uid(),
   game_id    text not null,
   player_id  text,
   stat       text not null,
@@ -42,9 +45,11 @@ alter table public.games enable row level security;
 alter table public.stat_events enable row level security;
 
 drop policy if exists "signed-in family account" on public.games;
-create policy "signed-in family account" on public.games
-  for all to authenticated using (true) with check (true);
+drop policy if exists "own games only" on public.games;
+create policy "own games only" on public.games
+  for all to authenticated using (owner_id = auth.uid()) with check (owner_id = auth.uid());
 
 drop policy if exists "signed-in family account" on public.stat_events;
-create policy "signed-in family account" on public.stat_events
-  for all to authenticated using (true) with check (true);
+drop policy if exists "own games only" on public.stat_events;
+create policy "own games only" on public.stat_events
+  for all to authenticated using (owner_id = auth.uid()) with check (owner_id = auth.uid());
