@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 5; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 6; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -35,7 +35,7 @@
   const S = {
     view: 'home', teams: [], player: null, settings: null,
     game: null, events: [], games: [], scoreOpen: false,
-    newTeamId: null, saveError: false, deviceId: null, syncText: ''
+    newTeamId: null, saveError: false, seasonRows: [], sFilter: 'all', sSeason: 'all', from: 'home', deviceId: null, syncText: ''
   };
 
   /* ---------- helpers ---------- */
@@ -193,6 +193,7 @@
     const evs = await DB.byIndex('statEvents', 'gameId', id);
     evs.sort((a, b) => a.ts - b.ts);
     S.game = g; S.events = evs;
+    if (S.view === 'season' || S.view === 'home') S.from = S.view;
     go(view || (g.status === 'live' ? 'board' : 'summary'));
   }
 
@@ -202,6 +203,7 @@
     if (view === 'home') {
       S.games = (await DB.all('games')).filter((g) => !g.deleted).sort((a, b) => b.date - a.date);
     }
+    if (view === 'season') await loadSeason();
     if (view === 'home' || view === 'settings') { S.syncText = await Sync.statusText(); Sync.kick(); }
     render();
     window.scrollTo(0, 0);
@@ -217,6 +219,7 @@
     if (S.view === 'board') html += boardView();
     else if (S.view === 'summary') html += summaryView();
     else if (S.view === 'settings') html += settingsView();
+    else if (S.view === 'season') html += seasonView();
     else html += homeView();
     app.innerHTML = html;
   }
@@ -255,7 +258,8 @@
       }
       h += '</section>';
     }
-    h += '<section class="card"><h2>Finished games</h2>';
+    h += '<section class="card"><h2>Finished games</h2>' +
+      (done.length ? '<button class="big seasonbtn" data-a="season">Season log and averages</button>' : '');
     if (!done.length) h += '<p class="muted">No finished games on this phone yet.</p>';
     for (const g of done) {
       const t = teamOf(g.teamId);
@@ -375,11 +379,18 @@
     const ms = Stats.courtMs(S.events, g.endedAt || Date.now());
     const hadClock = S.events.some((e) => e.stat === 'court');
 
-    let h = '<header class="bar"><button class="ghost" data-a="home">‹ Home</button><h1>Game Summary</h1><span></span></header><main>';
-    h += '<section class="card"><p class="muted">' + esc(dateStr(g.date)) + ' · ' + esc(team ? team.name : '') +
+    const back = S.from === 'season' ? 'season' : 'home';
+    let h = '<header class="bar"><button class="ghost" data-a="' + back + '">‹ ' + (back === 'season' ? 'Season' : 'Home') +
+      '</button><h1>Game Summary</h1><span></span></header><main>';
+    h += '<section class="card"><p class="muted">' + esc(dateStr(g.date)) + ' · ' + esc(timeOfDay(g.date)) + ' · ' + esc(team ? team.name : '') +
+      (g.season ? ' · ' + esc(g.season) : '') +
       (S.player.name ? ' · ' + esc(S.player.name) : '') + '</p>' +
       (g.status === 'live' && !mine(g) ? '<p class="foulnote warn">Still being scored on another phone. These numbers update when that phone syncs.</p>' : '') +
       '<label class="label" for="s-opp">Opponent</label><input id="s-opp" data-f="opponent" type="text" value="' + esc(g.opponent) + '" placeholder="Not entered">' +
+      '<label class="label" for="s-loc">Location / tournament</label><input id="s-loc" data-f="location" type="text" value="' + esc(g.location) + '" placeholder="Not entered">' +
+      '<div class="label">Did he start?</div><div class="seg">' +
+      '<button type="button" class="' + (g.starter === true ? 'sel' : '') + '" data-a="starter" data-v="yes">Started</button>' +
+      '<button type="button" class="' + (g.starter === false ? 'sel' : '') + '" data-a="starter" data-v="no">Came off the bench</button></div>' +
       '<div class="label">Final score ' + (g.result ? '<span class="result ' + g.result + '">' + g.result + '</span>' : '') + '</div>' +
       '<div class="finalscore"><label>Us<input data-f="ourScore" type="number" inputmode="numeric" min="0" value="' +
       (g.ourScore == null ? '' : g.ourScore) + '" placeholder="—"></label>' +
@@ -422,9 +433,104 @@
 
     h += '<p class="muted small">Game score is the Hollinger formula: points, rebounds, assists, steals and blocks add; ' +
       'missed shots, fouls and turnovers subtract. ' + S.events.length + ' taps saved on this phone.</p>';
-    h += '<button class="big primary" data-a="home">Done</button>' +
+    h += '<button class="big primary" data-a="' + back + '">Done</button>' +
       '<button class="big" data-a="reopen">Back to live game (fix or keep tracking)</button>' +
       '<button class="big dangerbtn" data-a="delgame">Delete this game</button></main>';
+    return h;
+  }
+
+  /* ---------- season log ---------- */
+  async function loadSeason() {
+    const games = (await DB.all('games')).filter((g) => !g.deleted && g.status === 'final').sort((a, b) => b.date - a.date);
+    const byGame = {};
+    for (const e of await DB.all('statEvents')) (byGame[e.gameId] = byGame[e.gameId] || []).push(e);
+    S.seasonRows = games.map((g) => {
+      const ev = (byGame[g.id] || []).sort((a, b) => a.ts - b.ts);
+      return { g: g, ev: ev, t: Stats.totals(ev), ms: Stats.courtMs(ev, g.endedAt || 0), clock: ev.some((e) => e.stat === 'court') };
+    });
+  }
+  const one = (x) => (Math.round(x * 10) / 10).toFixed(1);
+  const per = (sum, n) => (n ? one(sum / n) : '—');
+  const shortDate = (ts) => new Date(ts).toLocaleDateString([], { month: 'numeric', day: 'numeric' });
+
+  function seasonView() {
+    const seasons = Array.from(new Set(S.seasonRows.map((r) => r.g.season || ''))).sort();
+    const pick = seasons.indexOf(S.sSeason) === -1 ? 'all' : S.sSeason;
+    let rows = S.seasonRows;
+    if (S.sFilter !== 'all') rows = rows.filter((r) => r.g.teamId === S.sFilter);
+    if (pick !== 'all') rows = rows.filter((r) => (r.g.season || '') === pick);
+    const n = rows.length;
+    const T = Stats.totals([].concat.apply([], rows.map((r) => r.ev)));
+    const cnt = (res) => rows.filter((r) => r.g.result === res).length;
+    const w = cnt('W'), l = cnt('L'), ties = cnt('T');
+    const noScore = rows.filter((r) => !r.g.result).length;
+    const clockRows = rows.filter((r) => r.clock);
+    const msSum = clockRows.reduce((a, r) => a + r.ms, 0);
+    const marked = rows.filter((r) => r.g.starter != null).length;
+    const starts = rows.filter((r) => r.g.starter === true).length;
+
+    let h = '<header class="bar"><button class="ghost" data-a="home">‹ Home</button><h1>Season Log</h1><span></span></header><main>';
+    h += '<div class="seg three"><button class="' + (S.sFilter === 'all' ? 'sel' : '') + '" data-a="sfilter" data-id="all">All games</button>';
+    for (const t of S.teams) {
+      h += '<button class="' + (S.sFilter === t.id ? 'sel' : '') + '" data-a="sfilter" data-id="' + t.id + '">' + esc(t.name) + '</button>';
+    }
+    h += '</div>';
+    if (seasons.length > 1) {
+      h += '<label class="label">Season<select data-seasonpick="1"><option value="all">All seasons</option>' +
+        seasons.map((s) => '<option value="' + esc(s) + '"' + (pick === s ? ' selected' : '') + '>' + esc(s || 'Season not entered') + '</option>').join('') +
+        '</select></label>';
+    }
+    if (!n) {
+      h += '<section class="card"><p class="muted">' + (S.seasonRows.length ? 'No finished games match this filter.' : 'No finished games yet.') + '</p></section></main>';
+      return h;
+    }
+
+    h += '<section class="tiles four">' + tile('PPG', per(T.pts, n)) + tile('RPG', per(T.reb, n)) + tile('APG', per(T.ast, n)) +
+      tile('FG%', Stats.pct(T.fgm, T.fga)) + '</section>';
+
+    const line = (label, a, b) => '<tr><td>' + label + '</td><td>' + esc(a) + '</td><td>' + esc(b) + '</td></tr>';
+    h += '<section class="card"><h2>Averages and totals</h2><table class="stat avg"><tr><th></th><th>Per game</th><th>Total</th></tr>' +
+      line('Games', '', n) +
+      line('Record', '', w + '–' + l + (ties ? '–' + ties : '') + (noScore ? ' (' + noScore + ' with no final score)' : '')) +
+      line('Games started', '', marked ? starts + ' of ' + marked + ' marked' : 'Not marked') +
+      line('Minutes', clockRows.length ? one(msSum / 60000 / clockRows.length) : '—',
+        clockRows.length ? one(msSum / 60000) + (clockRows.length < n ? ' (' + clockRows.length + ' of ' + n + ' games timed)' : '') : 'Not tracked') +
+      line('Points', per(T.pts, n), T.pts) + line('Rebounds', per(T.reb, n), T.reb) +
+      line('Assists', per(T.ast, n), T.ast) + line('Steals', per(T.stl, n), T.stl) +
+      line('Blocks', per(T.blk, n), T.blk) + line('Turnovers', per(T.to, n), T.to) +
+      line('Fouls', per(T.foul, n), T.foul) + line('Deflections', per(T.defl, n), T.defl) +
+      line('Charges taken', per(T.charge, n), T.charge) +
+      line('Field goals', Stats.pct(T.fgm, T.fga), T.fgm + '–' + T.fga) +
+      line('3-pointers', Stats.pct(T.p3m, T.p3a), T.p3m + '–' + T.p3a) +
+      line('Free throws', Stats.pct(T.ftm, T.fta), T.ftm + '–' + T.fta) +
+      line('Effective FG%', Stats.efg(T), '') + line('Assist-to-turnover', Stats.astTo(T), '') +
+      line('Game score', per(T.gameScore, n), '') + '</table></section>';
+
+    const cols = ['PTS', 'REB', 'AST', 'MIN', 'FG', 'FG%', '3P', '3P%', 'FT', 'FT%', 'OREB', 'DREB', 'STL', 'BLK', 'TO', 'PF', 'DEFL', 'CHG', 'GmSc'];
+    const cells = (t, min, gs) => [t.pts, t.reb, t.ast, min, t.fgm + '–' + t.fga, Stats.pct(t.fgm, t.fga), t.p3m + '–' + t.p3a, Stats.pct(t.p3m, t.p3a),
+      t.ftm + '–' + t.fta, Stats.pct(t.ftm, t.fta), t.oreb, t.dreb, t.stl, t.blk, t.to, t.foul, t.defl, t.charge, gs];
+    h += '<section class="card"><h2>Game by game</h2><p class="muted small">Scroll sideways for every stat. Tap a game to open it.</p>' +
+      '<div class="scroll"><table class="stat log"><tr><th>Game</th><th>Result</th>' +
+      cols.map((c) => '<th>' + c + '</th>').join('') + '<th>ST</th><th>Team</th></tr>';
+    for (const r of rows) {
+      const g = r.g;
+      const team = teamOf(g.teamId);
+      const res = (g.ourScore != null && g.theirScore != null) ? (g.result || '') + ' ' + g.ourScore + '–' + g.theirScore : '—';
+      h += '<tr data-a="open" data-id="' + g.id + '"><td><b>' + esc(shortDate(g.date)) + '</b> ' + esc(g.opponent || 'not entered') + '</td><td>' + esc(res) + '</td>' +
+        cells(r.t, r.clock ? one(r.ms / 60000) : '—', one(r.t.gameScore)).map((c) => '<td>' + esc(c) + '</td>').join('') +
+        '<td>' + (g.starter === true ? '✓' : g.starter === false ? 'no' : '—') + '</td><td>' + esc(team ? team.name : '') + '</td></tr>';
+    }
+    h += '<tr class="foot"><td><b>Totals</b></td><td>' + w + '–' + l + (ties ? '–' + ties : '') + '</td>' +
+      cells(T, clockRows.length ? one(msSum / 60000) : '—', one(T.gameScore)).map((c) => '<td>' + esc(c) + '</td>').join('') +
+      '<td>' + (marked ? starts : '—') + '</td><td></td></tr>';
+    const A = {};
+    ['pts', 'oreb', 'dreb', 'reb', 'ast', 'stl', 'blk', 'to', 'foul', 'defl', 'charge'].forEach((k) => { A[k] = per(T[k], n); });
+    h += '<tr class="foot"><td><b>Per game</b></td><td></td>' +
+      [A.pts, A.reb, A.ast, clockRows.length ? one(msSum / 60000 / clockRows.length) : '—', per(T.fgm, n) + '–' + per(T.fga, n), Stats.pct(T.fgm, T.fga),
+        per(T.p3m, n) + '–' + per(T.p3a, n), Stats.pct(T.p3m, T.p3a), per(T.ftm, n) + '–' + per(T.fta, n), Stats.pct(T.ftm, T.fta),
+        A.oreb, A.dreb, A.stl, A.blk, A.to, A.foul, A.defl, A.charge, per(T.gameScore, n)]
+        .map((c) => '<td>' + esc(c) + '</td>').join('') + '<td></td><td></td></tr>';
+    h += '</table></div></section></main>';
     return h;
   }
 
@@ -493,6 +599,14 @@
     else if (a === 'end') endGame();
     else if (a === 'home') go('home');
     else if (a === 'settings') go('settings');
+    else if (a === 'season') go('season');
+    else if (a === 'sfilter') { S.sFilter = el.dataset.id; render(); }
+    else if (a === 'starter') {
+      const v = el.dataset.v === 'yes';
+      S.game.starter = S.game.starter === v ? null : v; // tap the chosen one again to clear it
+      saveGame().then(() => Sync.kick());
+      render();
+    }
     else if (a === 'open') openGame(el.dataset.id, el.dataset.view);
     else if (a === 'syncnow') { toast('Syncing…'); Sync.kick(); }
     else if (a === 'update') {
@@ -545,11 +659,13 @@
     const el = ev.target;
     const d = el.dataset;
     if (d.f && S.game) { // summary fields
-      if (d.f === 'opponent') S.game.opponent = el.value.trim();
+      if (d.f === 'opponent' || d.f === 'location') S.game[d.f] = el.value.trim();
       else S.game[d.f] = el.value === '' ? null : Math.max(0, parseInt(el.value, 10) || 0);
       finishFields(S.game);
       saveGame().then(() => Sync.kick());
       render();
+    } else if (d.seasonpick) {
+      S.sSeason = el.value; render();
     } else if (d.p) {
       S.player[d.p] = el.value.trim(); S.player.updatedAt = Date.now();
       DB.put('players', S.player).then(() => Sync.kick()).catch(saveFailed);
@@ -603,6 +719,7 @@
       return;
     }
     if (S.view === 'home' && pulled) { await refreshHome(); return; }
+    if (S.view === 'season' && pulled) { await loadSeason(); render(); return; }
     if (S.view === 'summary' && pulled && S.game) {
       const g = await DB.get('games', S.game.id);
       if (!g || g.deleted) { S.game = null; S.events = []; go('home'); return; }

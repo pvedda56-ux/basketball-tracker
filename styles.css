@@ -122,3 +122,19 @@ table.stat.two td:last-child { font-weight: 700; }
 .syncline { text-align: center; margin: 14px 4px 0; }
 .alertline { color: #ff8080; font-size: 14px; min-height: 1em; margin: 8px 0 0; }
 input[type=email], input[type=password] { width: 100%; font: inherit; font-size: 17px; color: var(--text); background: var(--bg); border: 1px solid #34425c; border-radius: 10px; padding: 12px; margin-top: 4px; }
+
+/* ----- season log ----- */
+.seg.three { grid-template-columns: repeat(3, 1fr); margin-bottom: 12px; }
+.seg.three button { font-size: 14px; padding: 0 4px; }
+.tiles.four { grid-template-columns: repeat(4, 1fr); }
+.tiles.four .tile { padding: 12px 4px; }
+.tiles.four .tile b { font-size: 24px; }
+.seasonbtn { margin: 4px 0 6px; border: 2px solid var(--accent); background: transparent; color: var(--accent); }
+table.stat.avg td:nth-child(2) { font-weight: 700; }
+table.stat.log { font-size: 14px; white-space: nowrap; }
+table.stat.log td, table.stat.log th { padding: 9px 8px; }
+table.stat.log td:first-child, table.stat.log th:first-child {
+  position: sticky; left: 0; background: var(--card); max-width: 150px; overflow: hidden; text-overflow: ellipsis; padding-left: 0;
+}
+table.stat.log tr[data-a] { cursor: pointer; }
+table.stat.log tr.foot td { border-top: 2px solid #46557a; font-weight: 700; }
