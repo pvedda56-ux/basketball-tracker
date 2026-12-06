@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 6; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 7; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -35,7 +35,7 @@
   const S = {
     view: 'home', teams: [], player: null, settings: null,
     game: null, events: [], games: [], scoreOpen: false,
-    newTeamId: null, saveError: false, seasonRows: [], sFilter: 'all', sSeason: 'all', from: 'home', deviceId: null, syncText: ''
+    newTeamId: null, saveError: false, seasonRows: [], notes: null, notesByGame: {}, sFilter: 'all', sSeason: 'all', from: 'home', deviceId: null, syncText: ''
   };
 
   /* ---------- helpers ---------- */
@@ -193,6 +193,7 @@
     const evs = await DB.byIndex('statEvents', 'gameId', id);
     evs.sort((a, b) => a.ts - b.ts);
     S.game = g; S.events = evs;
+    S.notes = (await DB.get('meta', noteKey(id))) || null;
     if (S.view === 'season' || S.view === 'home') S.from = S.view;
     go(view || (g.status === 'live' ? 'board' : 'summary'));
   }
@@ -202,6 +203,7 @@
     if (view === 'board') wakeOn(); else wakeOff();
     if (view === 'home') {
       S.games = (await DB.all('games')).filter((g) => !g.deleted).sort((a, b) => b.date - a.date);
+      await loadNotesMap();
     }
     if (view === 'season') await loadSeason();
     if (view === 'home' || view === 'settings') { S.syncText = await Sync.statusText(); Sync.kick(); }
@@ -220,6 +222,7 @@
     else if (S.view === 'summary') html += summaryView();
     else if (S.view === 'settings') html += settingsView();
     else if (S.view === 'season') html += seasonView();
+    else if (S.view === 'notes') html += notesView();
     else html += homeView();
     app.innerHTML = html;
   }
@@ -267,7 +270,7 @@
         ? (g.result ? g.result + ' ' : '') + g.ourScore + '–' + g.theirScore : 'score not entered';
       h += '<button class="gamerow" data-a="open" data-id="' + g.id + '"><span><b>vs ' +
         esc(g.opponent || 'opponent not entered') + '</b><small>' + esc(dateStr(g.date)) + ' · ' +
-        esc(t ? t.name : '') + '</small></span><span class="muted">' + esc(score) + ' ›</span></button>';
+        esc(t ? t.name : '') + (hasNotes(S.notesByGame[g.id]) ? ' · notes ✓' : ' · no notes yet') + '</small></span><span class="muted">' + esc(score) + ' ›</span></button>';
     }
     h += '</section><p class="muted small syncline" id="syncline">' + esc(S.syncText) + '</p>' +
       '<p class="muted small syncline">App version ' + APP_VERSION + '</p></main>';
@@ -431,6 +434,8 @@
     }
     h += '</table></div></section>';
 
+    h += notesCard();
+
     h += '<p class="muted small">Game score is the Hollinger formula: points, rebounds, assists, steals and blocks add; ' +
       'missed shots, fouls and turnovers subtract. ' + S.events.length + ' taps saved on this phone.</p>';
     h += '<button class="big primary" data-a="' + back + '">Done</button>' +
@@ -442,11 +447,12 @@
   /* ---------- season log ---------- */
   async function loadSeason() {
     const games = (await DB.all('games')).filter((g) => !g.deleted && g.status === 'final').sort((a, b) => b.date - a.date);
+    await loadNotesMap();
     const byGame = {};
     for (const e of await DB.all('statEvents')) (byGame[e.gameId] = byGame[e.gameId] || []).push(e);
     S.seasonRows = games.map((g) => {
       const ev = (byGame[g.id] || []).sort((a, b) => a.ts - b.ts);
-      return { g: g, ev: ev, t: Stats.totals(ev), ms: Stats.courtMs(ev, g.endedAt || 0), clock: ev.some((e) => e.stat === 'court') };
+      return { g: g, ev: ev, nt: S.notesByGame[g.id] || null, t: Stats.totals(ev), ms: Stats.courtMs(ev, g.endedAt || 0), clock: ev.some((e) => e.stat === 'court') };
     });
   }
   const one = (x) => (Math.round(x * 10) / 10).toFixed(1);
@@ -506,6 +512,30 @@
       line('Effective FG%', Stats.efg(T), '') + line('Assist-to-turnover', Stats.astTo(T), '') +
       line('Game score', per(T.gameScore, n), '') + '</table></section>';
 
+    const noted = rows.filter((r) => hasNotes(r.nt));
+    if (noted.length) {
+      const rated = noted.filter((r) => r.nt.rating);
+      const eff = noted.filter((r) => r.nt.effort);
+      const counts = {};
+      noted.forEach((r) => (r.nt.tags || []).forEach((t) => { counts[t] = (counts[t] || 0) + 1; }));
+      const tagList = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+      const work = noted.filter((r) => r.nt.workOn).slice(0, 5);
+      h += '<section class="card"><h2>From the notes</h2><table class="stat two">' +
+        row('Games with notes', noted.length + ' of ' + n) +
+        row('How I played (average)', rated.length ? one(rated.reduce((a, r) => a + r.nt.rating, 0) / rated.length) + ' of 5' : 'Not rated') +
+        row('Effort / energy (average)', eff.length ? one(eff.reduce((a, r) => a + r.nt.effort, 0) / eff.length) + ' of 5' : 'Not rated') +
+        '</table>';
+      if (tagList.length) {
+        h += '<div class="label">What keeps coming up</div><div class="chips">' +
+          tagList.map((t) => '<span class="chip sel">' + esc(t) + ' × ' + counts[t] + '</span>').join('') + '</div>';
+      }
+      if (work.length) {
+        h += '<div class="label">Recent "need to work on"</div>' + work.map((r) =>
+          '<p class="notetext"><small class="muted">' + esc(shortDate(r.g.date)) + ' vs ' + esc(r.g.opponent || 'not entered') + '</small><br>' + esc(r.nt.workOn) + '</p>').join('');
+      }
+      h += '</section>';
+    }
+
     const cols = ['PTS', 'REB', 'AST', 'MIN', 'FG', 'FG%', '3P', '3P%', 'FT', 'FT%', 'OREB', 'DREB', 'STL', 'BLK', 'TO', 'PF', 'DEFL', 'CHG', 'GmSc'];
     const cells = (t, min, gs) => [t.pts, t.reb, t.ast, min, t.fgm + '–' + t.fga, Stats.pct(t.fgm, t.fga), t.p3m + '–' + t.p3a, Stats.pct(t.p3m, t.p3a),
       t.ftm + '–' + t.fta, Stats.pct(t.ftm, t.fta), t.oreb, t.dreb, t.stl, t.blk, t.to, t.foul, t.defl, t.charge, gs];
@@ -531,6 +561,72 @@
         A.oreb, A.dreb, A.stl, A.blk, A.to, A.foul, A.defl, A.charge, per(T.gameScore, n)]
         .map((c) => '<td>' + esc(c) + '</td>').join('') + '<td></td><td></td></tr>';
     h += '</table></div></section></main>';
+    return h;
+  }
+
+  /* ---------- post-game notes ---------- */
+  const TAGS = ['Defense', 'Ball handling', 'Confidence', 'Shooting', 'Rebounding', 'Passing', 'Hustle', 'Decision making'];
+  const noteKey = (gameId) => 'notes:' + gameId;
+  async function loadNotesMap() {
+    const m = {};
+    for (const r of await DB.all('meta')) if (r.key.indexOf('notes:') === 0) m[r.gameId] = r;
+    S.notesByGame = m;
+  }
+  function hasNotes(nt) {
+    return !!(nt && (nt.rating || nt.effort || nt.played || nt.didWell || nt.workOn || nt.coachSaid || nt.other || (nt.tags && nt.tags.length)));
+  }
+  function blankNotes(gameId) {
+    return { key: noteKey(gameId), gameId: gameId, rating: null, played: '', effort: null, didWell: '', workOn: '', coachSaid: '', other: '', tags: [] };
+  }
+  let noteTimer = null;
+  function saveNotes(now) {
+    clearTimeout(noteTimer);
+    const write = () => {
+      noteTimer = null;
+      S.notes.updatedAt = Date.now();
+      S.notesByGame[S.notes.gameId] = S.notes;
+      DB.put('meta', S.notes).then(() => Sync.kick()).catch(saveFailed);
+    };
+    if (now) write(); else noteTimer = setTimeout(write, 700); // while typing, save shortly after the last keystroke
+  }
+  const dots = (n) => (n ? '●'.repeat(n) + '○'.repeat(5 - n) + '  ' + n + ' of 5' : 'Not rated');
+
+  function notesCard() {
+    const nt = S.notes;
+    let h = '<section class="card"><h2>Post-game notes</h2>';
+    if (!hasNotes(nt)) {
+      return h + '<p class="muted">No notes for this game yet.</p><button class="big primary" data-a="notes">Add post-game notes</button></section>';
+    }
+    const block = (label, text) => (text ? '<div class="label">' + label + '</div><p class="notetext">' + esc(text) + '</p>' : '');
+    h += '<div class="label">How I played</div><p class="notetext"><span class="dots">' + dots(nt.rating) + '</span>' +
+      (nt.played ? '<br>' + esc(nt.played) : '') + '</p>' +
+      '<div class="label">Effort / energy</div><p class="notetext"><span class="dots">' + dots(nt.effort) + '</span></p>' +
+      block('What I did well', nt.didWell) + block('What I need to work on', nt.workOn) +
+      block('What coach said', nt.coachSaid) + block('Other notes', nt.other);
+    if (nt.tags && nt.tags.length) h += '<div class="chips">' + nt.tags.map((t) => '<span class="chip sel">' + esc(t) + '</span>').join('') + '</div>';
+    return h + '<button class="big" data-a="notes">Edit notes</button></section>';
+  }
+
+  function notesView() {
+    const g = S.game;
+    const nt = S.notes;
+    const scale = (k) => '<div class="rate">' + [1, 2, 3, 4, 5].map((n) =>
+      '<button type="button" class="' + (nt[k] === n ? 'sel' : '') + '" data-a="rate" data-k="' + k + '" data-v="' + n + '">' + n + '</button>').join('') + '</div>';
+    const area = (k, label, ph) => '<label class="label" for="n-' + k + '">' + label + '</label>' +
+      '<textarea id="n-' + k + '" data-n="' + k + '" rows="3" placeholder="' + ph + '">' + esc(nt[k]) + '</textarea>';
+    const all = TAGS.concat((nt.tags || []).filter((t) => TAGS.indexOf(t) === -1));
+    let h = '<header class="bar"><button class="ghost" data-a="backsummary">‹ Game</button><h1>Post-game Notes</h1><span></span></header><main>';
+    h += '<p class="muted">vs ' + esc(g.opponent || 'opponent not entered') + ' · ' + esc(dateStr(g.date)) + '</p>';
+    h += '<section class="card"><h2>How I played</h2><p class="muted small">1 = rough game, 5 = my best</p>' + scale('rating') +
+      '<label class="label" for="n-played">In one sentence</label>' +
+      '<input id="n-played" data-n="played" type="text" value="' + esc(nt.played) + '" placeholder="How did it go?">' +
+      '<h2 class="gap">Effort / energy</h2><p class="muted small">1 = low, 5 = all out</p>' + scale('effort') + '</section>';
+    h += '<section class="card">' + area('didWell', 'What I did well', '') + area('workOn', 'What I need to work on', '') +
+      area('coachSaid', 'What coach said', '') + area('other', 'Other notes', '') + '</section>';
+    h += '<section class="card"><h2>Tags</h2><p class="muted small">Tap any that fit. They add up on the Season Log so you can see what keeps coming up.</p><div class="chips">' +
+      all.map((t) => '<button type="button" class="chip ' + ((nt.tags || []).indexOf(t) !== -1 ? 'sel' : '') + '" data-a="tag" data-v="' + esc(t) + '">' + esc(t) + '</button>').join('') +
+      '</div><div class="addtag"><input id="newtag" type="text" placeholder="Add your own tag" enterkeyhint="done"><button type="button" data-a="addtag">Add</button></div></section>';
+    h += '<p class="muted small">Notes save as you type.</p><button class="big primary" data-a="backsummary">Done</button></main>';
     return h;
   }
 
@@ -600,6 +696,21 @@
     else if (a === 'home') go('home');
     else if (a === 'settings') go('settings');
     else if (a === 'season') go('season');
+    else if (a === 'notes') { if (!S.notes) S.notes = blankNotes(S.game.id); go('notes'); }
+    else if (a === 'backsummary') { if (noteTimer) saveNotes(true); go('summary'); }
+    else if (a === 'rate') {
+      const v = Number(el.dataset.v);
+      S.notes[el.dataset.k] = S.notes[el.dataset.k] === v ? null : v; // tap the chosen number again to clear it
+      saveNotes(true); render();
+    }
+    else if (a === 'tag' || a === 'addtag') {
+      let t = el.dataset.v;
+      if (a === 'addtag') { t = (document.getElementById('newtag').value || '').trim(); if (!t) return; }
+      S.notes.tags = S.notes.tags || [];
+      const i = S.notes.tags.indexOf(t);
+      if (i === -1) S.notes.tags.push(t); else if (a === 'tag') S.notes.tags.splice(i, 1);
+      saveNotes(true); render();
+    }
     else if (a === 'sfilter') { S.sFilter = el.dataset.id; render(); }
     else if (a === 'starter') {
       const v = el.dataset.v === 'yes';
@@ -637,7 +748,7 @@
       if (!window.confirm('Delete this game and all of its taps? This cannot be undone.')) return;
       // leave a small "deleted" marker so the other phones remove it too
       const gone = { id: S.game.id, date: S.game.date, status: 'final', deleted: true, deviceId: S.game.deviceId, updatedAt: Date.now() };
-      DB.deleteGame(gone.id).then(() => DB.put('games', gone))
+      DB.deleteGame(gone.id).then(() => DB.put('games', gone)).then(() => DB.del('meta', noteKey(gone.id)))
         .then(() => { S.game = null; S.events = []; go('home'); }).catch(saveFailed);
     }
   });
@@ -653,6 +764,14 @@
         .then(() => go('settings'))
         .catch((e) => { msg.textContent = 'Could not sign in: ' + ((e && e.message) || 'no connection'); });
     }
+  });
+
+  /* notes: remember every keystroke so nothing typed is lost */
+  app.addEventListener('input', (ev) => {
+    const k = ev.target.dataset && ev.target.dataset.n;
+    if (!k || !S.notes) return;
+    S.notes[k] = ev.target.value;
+    saveNotes(false);
   });
 
   app.addEventListener('change', (ev) => {
@@ -703,6 +822,7 @@
     const f = document.getElementById('newgame');
     const keep = f ? { o: f.opponent.value, l: f.location.value } : null;
     S.games = (await DB.all('games')).filter((g) => !g.deleted).sort((a, b) => b.date - a.date);
+      await loadNotesMap();
     render();
     const f2 = document.getElementById('newgame');
     if (keep && f2) { f2.opponent.value = keep.o; f2.location.value = keep.l; }
@@ -711,6 +831,12 @@
   Sync.setOnChange(async (res) => {
     S.syncText = await Sync.statusText();
     const pulled = res && res.pulled;
+    if (res && res.notesPulled) { // notes arrived from another device
+      await loadNotesMap();
+      if (S.view === 'summary' && S.game) { S.notes = S.notesByGame[S.game.id] || null; render(); }
+      else if (S.view === 'season') { await loadSeason(); render(); }
+      else if (S.view === 'home') await refreshHome();
+    }
     if (res && res.profilePulled) { // names / team settings arrived from another device
       S.teams = (await DB.all('teams')).sort((a, b) => (a.order || 0) - (b.order || 0));
       S.player = (await DB.all('players'))[0];

@@ -168,12 +168,33 @@
         pulled++;
       }
     }
-    return pulled;
+    // Post-game notes, one row per game (key "notes:<game id>"). Kept apart from the game's
+    // stats so writing notes on one device never overwrites taps or scores from another.
+    let notesPulled = 0;
+    const localNotes = {};
+    for (const m of await DB.all('meta')) if (m.key.indexOf('notes:') === 0) localNotes[m.key] = m;
+    for (const k in localNotes) {
+      const mineAt = localNotes[k].updatedAt || 0;
+      const theirsAt = byKey[k] ? Number(byKey[k].updated_at) : 0;
+      if (mineAt > theirsAt) {
+        await rest('POST', 'profiles?on_conflict=owner_id,key',
+          [{ key: k, data: localNotes[k], updated_at: mineAt }], 'resolution=merge-duplicates');
+      }
+    }
+    for (const r of remote) {
+      if (r.key.indexOf('notes:') !== 0) continue;
+      const mineAt = localNotes[r.key] ? (localNotes[r.key].updatedAt || 0) : 0;
+      if (Number(r.updated_at) > mineAt) {
+        await DB.put('meta', Object.assign({}, r.data, { key: r.key, updatedAt: Number(r.updated_at) }));
+        notesPulled++;
+      }
+    }
+    return { settings: pulled, notes: notesPulled };
   }
 
   async function run() {
-    let profilePulled = 0;
-    try { profilePulled = await syncProfile(); state.profileError = null; }
+    let profilePulled = 0, notesPulled = 0;
+    try { const p = await syncProfile(); profilePulled = p.settings; notesPulled = p.notes; state.profileError = null; }
     catch (e) { console.error(e); state.profileError = (e && e.message) || 'unknown problem'; }
     const remote = await rest('GET', 'games?select=*');
     const remoteById = {};
@@ -191,7 +212,7 @@
       if (!g || Number(r.updated_at) > g.updatedAt) { await pullGame(r); pulled++; }
       else if (g.syncedAt !== g.updatedAt && Number(r.updated_at) === g.updatedAt) { g.syncedAt = g.updatedAt; await DB.put('games', g); }
     }
-    return { pushed: pushed, pulled: pulled, profilePulled: profilePulled };
+    return { pushed: pushed, pulled: pulled, profilePulled: profilePulled, notesPulled: notesPulled };
   }
 
   /* Ask for a sync. Safe to call often; only one runs at a time. */
@@ -227,7 +248,7 @@
     if (state.error) return 'SYNC FAILED: ' + state.error + '. ' + wait + 'Games are still safe on this phone.';
     if (navigator.onLine === false) return 'No connection. ' + wait + 'Will sync when there is signal.';
     if (waiting) return wait;
-    if (state.profileError) return 'Games synced, but names and team settings did NOT: ' + state.profileError;
+    if (state.profileError) return 'Games synced, but notes, names and team settings did NOT: ' + state.profileError;
     if (!state.lastAt) return 'Signed in. Not synced yet.';
     return 'Synced with the family account at ' +
       new Date(state.lastAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.';
