@@ -2,6 +2,7 @@
 (function () {
   'use strict';
 
+  const APP_VERSION = 5; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -264,7 +265,8 @@
         esc(g.opponent || 'opponent not entered') + '</b><small>' + esc(dateStr(g.date)) + ' · ' +
         esc(t ? t.name : '') + '</small></span><span class="muted">' + esc(score) + ' ›</span></button>';
     }
-    h += '</section><p class="muted small syncline" id="syncline">' + esc(S.syncText) + '</p></main>';
+    h += '</section><p class="muted small syncline" id="syncline">' + esc(S.syncText) + '</p>' +
+      '<p class="muted small syncline">App version ' + APP_VERSION + '</p></main>';
     return h;
   }
 
@@ -462,7 +464,8 @@
         '<p class="alertline" id="signinmsg"></p>' +
         '<button class="big primary" type="submit">Sign in</button></form>';
     }
-    h += '</section>';
+    h += '<p class="muted small">App version ' + APP_VERSION + '</p>' +
+      '<button class="big" data-a="update">Check for app update</button></section>';
     h += '<section class="card"><h2>What shows on the board</h2>';
     for (const pair of TOGGLE_LIST) {
       h += '<label class="check"><input type="checkbox" data-stat-toggle="' + pair[0] + '"' + (on(pair[0]) ? ' checked' : '') + '>' + pair[1] + '</label>';
@@ -492,6 +495,15 @@
     else if (a === 'settings') go('settings');
     else if (a === 'open') openGame(el.dataset.id, el.dataset.view);
     else if (a === 'syncnow') { toast('Syncing…'); Sync.kick(); }
+    else if (a === 'update') {
+      if (navigator.onLine === false || !('caches' in window)) { toast('Needs a connection to update'); return; }
+      toast('Getting the latest version…');
+      // throw away the saved copy of the app (not the games) and load it fresh
+      Promise.resolve(navigator.serviceWorker && navigator.serviceWorker.getRegistration())
+        .then((r) => r && r.update()).catch(() => {})
+        .then(() => caches.keys()).then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        .then(() => window.location.reload());
+    }
     else if (a === 'signout') {
       if (!window.confirm('Sign out on this phone? Games already on this phone stay here.')) return;
       Sync.signOut().then(() => go('settings'));
@@ -626,6 +638,14 @@
   init();
 
   if ('serviceWorker' in navigator) {
+    // when a new version finishes installing, switch to it right away (never in the middle of a live game)
+    const hadOne = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadOne || reloaded || S.view === 'board') return;
+      reloaded = true;
+      window.location.reload();
+    });
     window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
   }
 })();
