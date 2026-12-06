@@ -53,3 +53,8 @@ drop policy if exists "signed-in family account" on public.stat_events;
 drop policy if exists "own games only" on public.stat_events;
 create policy "own games only" on public.stat_events
   for all to authenticated using (owner_id = auth.uid()) with check (owner_id = auth.uid());
+
+-- Let signed-in logins use the tables at all (the rules above still limit each login to its own games).
+-- People who are not signed in get nothing.
+grant select, insert, update, delete on public.games to authenticated;
+grant select, insert, update, delete on public.stat_events to authenticated;

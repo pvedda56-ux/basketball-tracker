@@ -1,6 +1,6 @@
 /* Offline support: keeps a copy of the app on the phone so it opens with no signal.
    Bump CACHE when files change so phones pick up the new version. */
-const CACHE = 'stat-tracker-v2';
+const CACHE = 'stat-tracker-v3';
 const ASSETS = [
   './', 'index.html', 'styles.css', 'db.js', 'stats.js', 'config.js', 'sync.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'
