@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 8; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 9; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -754,18 +754,132 @@
     if (!videoEl) {
       videoEl = document.createElement('video');
       videoEl.controls = true; videoEl.playsInline = true; videoEl.preload = 'metadata'; videoEl.className = 'player';
+      // stop at the end of the clip that is playing
+      videoEl.addEventListener('timeupdate', () => {
+        const c = S.video && S.video.clip;
+        if (c && videoEl.dataset.vid === c.vid && videoEl.currentTime >= c.end) { videoEl.pause(); S.video.clip = null; }
+      });
     }
     if (videoEl.dataset.vid !== id) { videoEl.src = VIDEO_FILES[id].url; videoEl.dataset.vid = id; }
     S.video.current = id;
+  }
+
+  /* ---------- game video, step 2: one clip list for the whole game ---------- */
+  const CLIP_FILTERS = [['all', 'All plays'], ['made', 'Made shots'], ['shots', 'All shots'], ['ast', 'Assists'], ['reb', 'Rebounds'],
+    ['def', 'Steals & blocks'], ['hustle', 'Hustle'], ['to', 'Turnovers'], ['foul', 'Fouls']];
+  function clipMatch(e, f) {
+    const shot = e.stat === '2pt' || e.stat === '3pt' || e.stat === 'ft';
+    if (f === 'made') return shot && e.value === 'made';
+    if (f === 'shots') return shot;
+    if (f === 'ast') return e.stat === 'ast';
+    if (f === 'reb') return e.stat === 'oreb' || e.stat === 'dreb';
+    if (f === 'def') return e.stat === 'stl' || e.stat === 'blk';
+    if (f === 'hustle') return e.stat === 'defl' || e.stat === 'charge';
+    if (f === 'to') return e.stat === 'to';
+    if (f === 'foul') return e.stat === 'foul';
+    return true;
+  }
+  const clipLead = () => S.settings.clipLead || 6;  // seconds before the tap
+  const clipTail = () => S.settings.clipTail || 4;  // seconds after the tap
+  /* Every play he made, with where it sits in which video (or no video). */
+  function buildClips() {
+    const V = S.video;
+    const nudges = V.meta.nudges || {};
+    return S.events.filter((e) => e.stat !== 'court' && e.stat !== 'score_us' && e.stat !== 'score_them').map((e) => {
+      const v = V.meta.videos.find((x) => x.startTs != null && e.ts >= x.startTs && e.ts <= x.startTs + x.duration * 1000);
+      if (!v) return { e: e, v: null };
+      const pos = (e.ts - v.startTs) / 1000 + (nudges[e.id] || 0);
+      return { e: e, v: v, pos: pos, start: Math.max(0, pos - clipLead()), end: Math.min(v.duration, pos + clipTail()), here: !!VIDEO_FILES[v.id] };
+    });
+  }
+  const shownClips = () => buildClips().filter((c) => clipMatch(c.e, S.video.filter) && (S.video.period === 'all' || c.e.period === S.video.period));
+
+  function seekPlay(t) {
+    const start = () => { videoEl.currentTime = t; videoEl.play().catch(() => {}); };
+    if (videoEl.readyState >= 1) start(); else videoEl.addEventListener('loadedmetadata', start, { once: true });
+  }
+  function playClip(id) {
+    const V = S.video;
+    const c = buildClips().find((x) => x.e.id === id);
+    if (!c || !c.v) return;
+    if (!c.here) { toast('Add that video again from Photos to play this clip'); return; }
+    V.clipId = id; V.lining = false;
+    showVideo(c.v.id);
+    V.clip = { vid: c.v.id, end: c.end };
+    render();
+    seekPlay(c.start);
+  }
+  function stepClip(dir) {
+    const list = shownClips().filter((c) => c.v && c.here);
+    const i = list.findIndex((c) => c.e.id === S.video.clipId);
+    const next = list[i === -1 ? (dir > 0 ? 0 : list.length - 1) : i + dir];
+    if (next) playClip(next.e.id); else toast(dir > 0 ? 'That was the last clip' : 'That was the first clip');
   }
 
   function videoView() {
     const g = S.game;
     const V = S.video;
     const vids = V.meta.videos.slice().sort((a, b) => (a.startTs == null ? Infinity : a.startTs) - (b.startTs == null ? Infinity : b.startTs));
+    const numOf = (v) => vids.indexOf(v) + 1;
     const taps = tapEvents();
+    const clips = buildClips();
     let h = '<header class="bar"><button class="ghost" data-a="backsummary">‹ Game</button><h1>Game Video</h1><span></span></header><main>';
     h += '<p class="muted">vs ' + esc(g.opponent || 'opponent not entered') + ' · ' + esc(dateStr(g.date)) + '</p>';
+
+    /* --- player --- */
+    const cur = V.meta.videos.find((v) => v.id === V.current);
+    if (cur && VIDEO_FILES[cur.id]) {
+      h += '<section class="card playercard' + (V.lining ? '' : ' stick') + '"><div id="videoslot"></div>';
+      if (V.lining) {
+        const tapBtn = (e) => '<button class="taprow" data-a="vsync" data-id="' + e.id + '"><b>' + esc(describe(e)) +
+          '</b><small>' + esc(e.period) + ' · ' + esc(clockTime(e.ts)) + '</small></button>';
+        h += '<div class="foulnote warn">Lining up Video ' + numOf(cur) + ': play it and pause right on a play you tapped (a made shot is easiest). Then tap that play in the list below.</div>' +
+          '<div class="taplist">' + (taps.length ? taps.map(tapBtn).join('') : '<p class="muted">This game has no taps to line up with.</p>') + '</div>' +
+          '<button class="big" data-a="vcancel">Cancel</button>';
+      } else {
+        const cc = clips.find((c) => c.e.id === V.clipId);
+        if (cc && cc.v && cc.v.id === cur.id) {
+          const shift = (V.meta.nudges || {})[cc.e.id] || 0;
+          h += '<p class="nowclip"><b>' + esc(describe(cc.e)) + '</b> <small>' + esc(cc.e.period) + ' · ' + esc(clockTime(cc.e.ts)) + ' · Video ' + numOf(cur) + '</small></p>' +
+            '<div class="cliprowbtns"><button data-a="cprev">‹ Prev</button><button data-a="cplay" data-id="' + cc.e.id + '">Replay</button><button data-a="cnext">Next ›</button></div>' +
+            '<div class="cliprowbtns small"><span>Wrong moment?</span><button data-a="cnudge" data-d="-2">2s earlier</button><button data-a="cnudge" data-d="2">2s later</button>' +
+            (shift ? '<button data-a="cnudge" data-d="0">Reset (' + (shift > 0 ? '+' : '') + shift + 's)</button>' : '') + '</div>';
+        } else {
+          h += '<p class="nowclip"><b>Video ' + numOf(cur) + '</b> <small>whole video</small></p>' +
+            (cur.startTs == null ? '<p class="foulnote warn">This video is not lined up with the taps yet.</p><button class="big primary" data-a="vline" data-id="' + cur.id + '">Line it up</button>' : '');
+        }
+      }
+      h += '</section>';
+    }
+
+    /* --- clips --- */
+    if (vids.length) {
+      const periods = [];
+      clips.forEach((c) => { if (periods.indexOf(c.e.period) === -1) periods.push(c.e.period); });
+      const shown = clips.filter((c) => clipMatch(c.e, V.filter) && (V.period === 'all' || c.e.period === V.period));
+      const onVideo = shown.filter((c) => c.v).length;
+      const opt = (list, val) => list.map((n) => '<option value="' + n + '"' + (n === val ? ' selected' : '') + '>' + n + ' sec</option>').join('');
+      h += '<section class="card"><h2>Clips</h2><div class="chips">' +
+        CLIP_FILTERS.map((f) => '<button class="chip ' + (V.filter === f[0] ? 'sel' : '') + '" data-a="cfilter" data-v="' + f[0] + '">' + f[1] + '</button>').join('') + '</div>';
+      if (periods.length > 1) {
+        h += '<div class="chips">' + ['all'].concat(periods).map((p) =>
+          '<button class="chip ' + (V.period === p ? 'sel' : '') + '" data-a="cperiod" data-v="' + esc(p) + '">' + (p === 'all' ? 'Whole game' : esc(p)) + '</button>').join('') + '</div>';
+      }
+      h += '<div class="timing"><label>Start before the tap<select data-clipset="clipLead">' + opt([3, 4, 5, 6, 8, 10, 12, 15], clipLead()) + '</select></label>' +
+        '<label>End after the tap<select data-clipset="clipTail">' + opt([2, 3, 4, 5, 6, 8, 10], clipTail()) + '</select></label></div>' +
+        '<p class="muted small">' + onVideo + (onVideo === 1 ? ' clip' : ' clips') + ' on video' +
+        (shown.length - onVideo ? ' · ' + (shown.length - onVideo) + ' not on video' : '') + '</p>';
+      if (!shown.length) h += '<p class="muted">No plays match this filter.</p>';
+      for (const c of shown) {
+        const where = !c.v ? 'not on video' : !c.here ? 'Video ' + numOf(c.v) + ' · add it again' : 'Video ' + numOf(c.v) + ' · ' + Stats.clock(c.pos * 1000);
+        h += '<button class="cliprow ' + (V.clipId === c.e.id ? 'sel ' : '') + (c.v && c.here ? '' : 'novid') + '"' +
+          (c.v ? ' data-a="cplay" data-id="' + c.e.id + '"' : '') + '><span><b>' + esc(describe(c.e)) + '</b><small>' + esc(c.e.period) + ' · ' + esc(clockTime(c.e.ts)) +
+          '</small></span><small>' + where + '</small></button>';
+      }
+      h += '</section>';
+    }
+
+    /* --- the videos themselves --- */
     h += '<section class="card"><h2>Videos for this game</h2>' +
       '<p class="muted small">Film with the Camera app, then add the videos here. You can pick several at once. They stay in Photos and are not uploaded or copied into the app.</p>' +
       '<label class="big primary filebtn">Add videos from Photos<input id="vidpick" type="file" accept="video/*" multiple hidden></label>' +
@@ -787,36 +901,14 @@
         '<small>' + status + '</small>' +
         (here ? '' : '<small class="needs">Add it again from Photos to play it. Its line-up is remembered.</small>') +
         '<div class="vidbtns">' +
-        (here ? '<button data-a="vplay" data-id="' + v.id + '">Play</button><button data-a="vline" data-id="' + v.id + '">Line up</button>' : '') +
+        (here ? '<button data-a="vplay" data-id="' + v.id + '">Play all</button><button data-a="vline" data-id="' + v.id + '">Line up</button>' : '') +
         '<button class="rm" data-a="vremove" data-id="' + v.id + '">Remove</button></div></div>';
     });
     if (vids.length && taps.length) {
       const covered = taps.filter((e) => vids.some((v) => v.startTs != null && e.ts >= v.startTs && e.ts <= v.startTs + v.duration * 1000)).length;
       h += '<p class="muted small">' + covered + ' of ' + taps.length + ' taps in this game fall inside these videos.</p>';
     }
-    h += '</section>';
-
-    const cur = V.meta.videos.find((v) => v.id === V.current);
-    if (cur && VIDEO_FILES[cur.id]) {
-      const num = vids.indexOf(cur) + 1;
-      h += '<section class="card"><h2>Video ' + num + '</h2><div id="videoslot"></div>';
-      const tapBtn = (e, action) => '<button class="taprow" data-a="' + action + '" data-id="' + e.id + '"><b>' + esc(describe(e)) +
-        '</b><small>' + esc(e.period) + ' · ' + esc(clockTime(e.ts)) + '</small></button>';
-      if (V.lining) {
-        h += '<div class="foulnote warn">Lining up: play the video and pause right on a play you tapped (a made shot is easiest). Then tap that play in the list below.</div>' +
-          '<div class="taplist">' + (taps.length ? taps.map((e) => tapBtn(e, 'vsync')).join('') : '<p class="muted">This game has no taps to line up with.</p>') + '</div>' +
-          '<button class="big" data-a="vcancel">Cancel</button>';
-      } else if (cur.startTs == null) {
-        h += '<p class="foulnote warn">This video is not lined up with the taps yet.</p><button class="big primary" data-a="vline" data-id="' + cur.id + '">Line it up</button>';
-      } else {
-        const mine = tapsIn(cur);
-        h += '<div class="label">Check the line-up: tap a play to jump to a few seconds before it</div><div class="taplist">' +
-          (mine.length ? mine.map((e) => tapBtn(e, 'vjump')).join('') : '<p class="muted">No taps fall inside this video.</p>') + '</div>' +
-          '<p class="muted small">If the plays show up at the wrong moment, use Line up to fix this video.</p>';
-      }
-      h += '</section>';
-    }
-    h += '</main>';
+    h += '</section></main>';
     return h;
   }
 
@@ -888,20 +980,29 @@
     else if (a === 'season') go('season');
     else if (a === 'video') {
       DB.get('meta', videoKey(S.game.id)).then((m) => {
-        S.video = { meta: m || { key: videoKey(S.game.id), gameId: S.game.id, videos: [] }, current: null, lining: false, busy: null };
+        S.video = { meta: m || { key: videoKey(S.game.id), gameId: S.game.id, videos: [] }, current: null, lining: false, busy: null, filter: 'all', period: 'all', clipId: null, clip: null };
         go('video');
       });
     }
     else if (a === 'vplay' || a === 'vline') {
-      showVideo(el.dataset.id); S.video.lining = a === 'vline'; render();
-      if (a === 'vplay') videoEl.play().catch(() => {});
-      const slot = document.getElementById('videoslot'); if (slot) slot.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      showVideo(el.dataset.id); S.video.lining = a === 'vline'; S.video.clipId = null; S.video.clip = null; render();
+      if (a === 'vplay') seekPlay(0);
+      window.scrollTo(0, 0);
     }
     else if (a === 'vcancel') { S.video.lining = false; render(); }
-    else if (a === 'vjump') {
-      const v = S.video.meta.videos.find((x) => x.id === S.video.current);
-      const e = S.events.find((x) => x.id === el.dataset.id);
-      if (v && e && videoEl) { videoEl.currentTime = Math.max(0, (e.ts - v.startTs - LEAD_MS) / 1000); videoEl.play().catch(() => {}); }
+    else if (a === 'cplay') playClip(el.dataset.id);
+    else if (a === 'cprev') stepClip(-1);
+    else if (a === 'cnext') stepClip(1);
+    else if (a === 'cfilter') { S.video.filter = el.dataset.v; render(); }
+    else if (a === 'cperiod') { S.video.period = el.dataset.v; render(); }
+    else if (a === 'cnudge') { // this one clip shows the wrong moment: shift it and play it again
+      const m = S.video.meta;
+      const id = S.video.clipId;
+      if (!id) return;
+      m.nudges = m.nudges || {};
+      const d = Number(el.dataset.d);
+      if (d === 0) delete m.nudges[id]; else m.nudges[id] = (m.nudges[id] || 0) + d;
+      saveVideoMeta(); playClip(id);
     }
     else if (a === 'vsync') {
       const v = S.video.meta.videos.find((x) => x.id === S.video.current);
@@ -910,7 +1011,7 @@
       videoEl.pause();
       v.startTs = Math.round(e.ts - videoEl.currentTime * 1000); // the moment on screen now = the moment of that tap
       v.source = 'manual';
-      S.video.lining = false;
+      S.video.lining = false; S.video.clipId = null; S.video.clip = null;
       saveVideoMeta(); render(); toast('Lined up to ' + describe(e));
     }
     else if (a === 'vremove') {
@@ -1002,6 +1103,7 @@
   app.addEventListener('change', (ev) => {
     const el = ev.target;
     const d = el.dataset;
+    if (d.clipset) { S.settings[d.clipset] = Number(el.value); DB.put('meta', S.settings).catch(saveFailed); render(); return; }
     if (el.id === 'vidpick') { if (el.files && el.files.length) addVideos(el.files); el.value = ''; return; }
     if (d.f && S.game) { // summary fields
       if (d.f === 'opponent' || d.f === 'location') S.game[d.f] = el.value.trim();
