@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 9; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 10; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -757,8 +757,12 @@
       // stop at the end of the clip that is playing
       videoEl.addEventListener('timeupdate', () => {
         const c = S.video && S.video.clip;
-        if (c && videoEl.dataset.vid === c.vid && videoEl.currentTime >= c.end) { videoEl.pause(); S.video.clip = null; }
+        if (c && videoEl.dataset.vid === c.vid && videoEl.currentTime >= c.end) {
+          S.video.clip = null;
+          if (S.video.reelOn) reelNext(); else videoEl.pause();
+        }
       });
+      videoEl.addEventListener('ended', () => { if (S.video && S.video.reelOn) { S.video.clip = null; reelNext(); } });
     }
     if (videoEl.dataset.vid !== id) { videoEl.src = VIDEO_FILES[id].url; videoEl.dataset.vid = id; }
     S.video.current = id;
@@ -766,7 +770,7 @@
 
   /* ---------- game video, step 2: one clip list for the whole game ---------- */
   const CLIP_FILTERS = [['all', 'All plays'], ['made', 'Made shots'], ['shots', 'All shots'], ['ast', 'Assists'], ['reb', 'Rebounds'],
-    ['def', 'Steals & blocks'], ['hustle', 'Hustle'], ['to', 'Turnovers'], ['foul', 'Fouls']];
+    ['def', 'Steals & blocks'], ['hustle', 'Hustle'], ['to', 'Turnovers'], ['foul', 'Fouls'], ['reel', '★ In reel']];
   function clipMatch(e, f) {
     const shot = e.stat === '2pt' || e.stat === '3pt' || e.stat === 'ft';
     if (f === 'made') return shot && e.value === 'made';
@@ -792,7 +796,75 @@
       return { e: e, v: v, pos: pos, start: Math.max(0, pos - clipLead()), end: Math.min(v.duration, pos + clipTail()), here: !!VIDEO_FILES[v.id] };
     });
   }
-  const shownClips = () => buildClips().filter((c) => clipMatch(c.e, S.video.filter) && (S.video.period === 'all' || c.e.period === S.video.period));
+  const inReel = (id) => (S.video.meta.reel || []).indexOf(id) !== -1;
+  const shownClips = () => buildClips().filter((c) => (S.video.filter === 'reel' ? inReel(c.e.id) : clipMatch(c.e, S.video.filter)) &&
+    (S.video.period === 'all' || c.e.period === S.video.period));
+  const sortedVids = () => S.video.meta.videos.slice().sort((a, b) => (a.startTs == null ? Infinity : a.startTs) - (b.startTs == null ? Infinity : b.startTs));
+
+  /* ---------- game video, step 3: the highlight reel (starred clips played back to back) ---------- */
+  const reelClips = () => buildClips().filter((c) => inReel(c.e.id) && c.v && c.here);
+  function reelNext() {
+    const list = reelClips();
+    const i = list.findIndex((c) => c.e.id === S.video.clipId);
+    if (i !== -1 && i + 1 < list.length) { playClip(list[i + 1].e.id); return; }
+    videoEl.pause();
+    S.video.reelOn = false; S.video.clip = null;
+    refreshClipUI();
+    toast('End of the highlight reel');
+  }
+  function reelBarHTML() {
+    const V = S.video;
+    const all = buildClips().filter((c) => inReel(c.e.id) && c.v);
+    const ok = all.filter((c) => c.here);
+    let h = '<div class="reelbar"><b>★ Highlight reel</b>';
+    if (!all.length) return h + '<small>Tap ★ on the clips you want, or add every clip in the current filter.</small></div>';
+    const secs = ok.reduce((a, c) => a + (c.end - c.start), 0);
+    h += '<small>' + ok.length + (ok.length === 1 ? ' clip' : ' clips') + ' · about ' + Stats.clock(secs * 1000) +
+      (all.length - ok.length ? ' · ' + (all.length - ok.length) + ' more need their video added again' : '') + '</small>';
+    if (ok.length) {
+      h += '<button class="big primary" data-a="' + (V.reelOn ? 'reelstop' : 'reelplay') + '">' + (V.reelOn ? '■ Stop reel' : '▶ Play highlight reel') + '</button>';
+    }
+    return h + '</div>';
+  }
+  /* What sits under the player: which clip is on, and its buttons. */
+  function clipPanelHTML() {
+    const V = S.video;
+    const cur = V.meta.videos.find((v) => v.id === V.current);
+    if (!cur) return '';
+    const num = sortedVids().indexOf(cur) + 1;
+    const cc = buildClips().find((c) => c.e.id === V.clipId);
+    if (cc && cc.v && cc.v.id === cur.id) {
+      const shift = (V.meta.nudges || {})[cc.e.id] || 0;
+      let h = '';
+      if (V.reelOn) {
+        const list = reelClips();
+        h += '<p class="reeltag">★ Highlight reel · clip ' + (list.findIndex((c) => c.e.id === cc.e.id) + 1) + ' of ' + list.length + '</p>';
+      }
+      return h + '<p class="nowclip"><b>' + esc(describe(cc.e)) + '</b> <small>' + esc(cc.e.period) + ' · ' + esc(clockTime(cc.e.ts)) + ' · Video ' + num + '</small></p>' +
+        '<div class="cliprowbtns"><button data-a="cprev">‹ Prev</button>' +
+        (V.reelOn ? '<button data-a="reelstop">■ Stop</button>' : '<button data-a="cplay" data-id="' + cc.e.id + '">Replay</button>') +
+        '<button data-a="cnext">Next ›</button></div>' +
+        '<div class="cliprowbtns small"><span>Wrong moment?</span><button data-a="cnudge" data-d="-2">2s earlier</button><button data-a="cnudge" data-d="2">2s later</button>' +
+        (shift ? '<button data-a="cnudge" data-d="0">Reset (' + (shift > 0 ? '+' : '') + shift + 's)</button>' : '') + '</div>';
+    }
+    return '<p class="nowclip"><b>Video ' + num + '</b> <small>whole video</small></p>' +
+      (cur.startTs == null ? '<p class="foulnote warn">This video is not lined up with the taps yet.</p><button class="big primary" data-a="vline" data-id="' + cur.id + '">Line it up</button>' : '');
+  }
+  /* Update the clip screen in place, without rebuilding it, so the video keeps playing smoothly. */
+  function refreshClipUI() {
+    const panel = document.getElementById('clippanel');
+    const bar = document.getElementById('reelbar');
+    const slot = document.getElementById('videoslot');
+    if (!panel || !bar || !slot || !videoEl || !slot.contains(videoEl) || S.video.filter === 'reel') { render(); return; }
+    panel.innerHTML = clipPanelHTML();
+    bar.innerHTML = reelBarHTML();
+    document.querySelectorAll('.cliprow').forEach((r) => {
+      r.classList.toggle('sel', r.dataset.clip === S.video.clipId);
+      const st = r.querySelector('.star');
+      if (st) st.classList.toggle('on', inReel(r.dataset.clip));
+    });
+    document.querySelectorAll('.vid').forEach((r) => r.classList.toggle('sel', r.dataset.vid === S.video.current));
+  }
 
   function seekPlay(t) {
     const start = () => { videoEl.currentTime = t; videoEl.play().catch(() => {}); };
@@ -806,11 +878,11 @@
     V.clipId = id; V.lining = false;
     showVideo(c.v.id);
     V.clip = { vid: c.v.id, end: c.end };
-    render();
+    refreshClipUI();
     seekPlay(c.start);
   }
   function stepClip(dir) {
-    const list = shownClips().filter((c) => c.v && c.here);
+    const list = S.video.reelOn ? reelClips() : shownClips().filter((c) => c.v && c.here);
     const i = list.findIndex((c) => c.e.id === S.video.clipId);
     const next = list[i === -1 ? (dir > 0 ? 0 : list.length - 1) : i + dir];
     if (next) playClip(next.e.id); else toast(dir > 0 ? 'That was the last clip' : 'That was the first clip');
@@ -837,17 +909,7 @@
           '<div class="taplist">' + (taps.length ? taps.map(tapBtn).join('') : '<p class="muted">This game has no taps to line up with.</p>') + '</div>' +
           '<button class="big" data-a="vcancel">Cancel</button>';
       } else {
-        const cc = clips.find((c) => c.e.id === V.clipId);
-        if (cc && cc.v && cc.v.id === cur.id) {
-          const shift = (V.meta.nudges || {})[cc.e.id] || 0;
-          h += '<p class="nowclip"><b>' + esc(describe(cc.e)) + '</b> <small>' + esc(cc.e.period) + ' · ' + esc(clockTime(cc.e.ts)) + ' · Video ' + numOf(cur) + '</small></p>' +
-            '<div class="cliprowbtns"><button data-a="cprev">‹ Prev</button><button data-a="cplay" data-id="' + cc.e.id + '">Replay</button><button data-a="cnext">Next ›</button></div>' +
-            '<div class="cliprowbtns small"><span>Wrong moment?</span><button data-a="cnudge" data-d="-2">2s earlier</button><button data-a="cnudge" data-d="2">2s later</button>' +
-            (shift ? '<button data-a="cnudge" data-d="0">Reset (' + (shift > 0 ? '+' : '') + shift + 's)</button>' : '') + '</div>';
-        } else {
-          h += '<p class="nowclip"><b>Video ' + numOf(cur) + '</b> <small>whole video</small></p>' +
-            (cur.startTs == null ? '<p class="foulnote warn">This video is not lined up with the taps yet.</p><button class="big primary" data-a="vline" data-id="' + cur.id + '">Line it up</button>' : '');
-        }
+        h += '<div id="clippanel">' + clipPanelHTML() + '</div>';
       }
       h += '</section>';
     }
@@ -856,10 +918,10 @@
     if (vids.length) {
       const periods = [];
       clips.forEach((c) => { if (periods.indexOf(c.e.period) === -1) periods.push(c.e.period); });
-      const shown = clips.filter((c) => clipMatch(c.e, V.filter) && (V.period === 'all' || c.e.period === V.period));
+      const shown = shownClips();
       const onVideo = shown.filter((c) => c.v).length;
       const opt = (list, val) => list.map((n) => '<option value="' + n + '"' + (n === val ? ' selected' : '') + '>' + n + ' sec</option>').join('');
-      h += '<section class="card"><h2>Clips</h2><div class="chips">' +
+      h += '<section class="card"><h2>Clips</h2><div id="reelbar">' + reelBarHTML() + '</div><div class="chips">' +
         CLIP_FILTERS.map((f) => '<button class="chip ' + (V.filter === f[0] ? 'sel' : '') + '" data-a="cfilter" data-v="' + f[0] + '">' + f[1] + '</button>').join('') + '</div>';
       if (periods.length > 1) {
         h += '<div class="chips">' + ['all'].concat(periods).map((p) =>
@@ -869,12 +931,17 @@
         '<label>End after the tap<select data-clipset="clipTail">' + opt([2, 3, 4, 5, 6, 8, 10], clipTail()) + '</select></label></div>' +
         '<p class="muted small">' + onVideo + (onVideo === 1 ? ' clip' : ' clips') + ' on video' +
         (shown.length - onVideo ? ' · ' + (shown.length - onVideo) + ' not on video' : '') + '</p>';
-      if (!shown.length) h += '<p class="muted">No plays match this filter.</p>';
+      if (onVideo) {
+        h += '<div class="cliprowbtns small"><button data-a="reeladd">★ Add these ' + onVideo + ' to the reel</button>' +
+          ((V.meta.reel || []).length ? '<button data-a="reelclear">Clear the reel</button>' : '') + '</div>';
+      }
+      if (!shown.length) h += '<p class="muted">' + (V.filter === 'reel' ? 'Nothing in the reel yet.' : 'No plays match this filter.') + '</p>';
       for (const c of shown) {
         const where = !c.v ? 'not on video' : !c.here ? 'Video ' + numOf(c.v) + ' · add it again' : 'Video ' + numOf(c.v) + ' · ' + Stats.clock(c.pos * 1000);
-        h += '<button class="cliprow ' + (V.clipId === c.e.id ? 'sel ' : '') + (c.v && c.here ? '' : 'novid') + '"' +
-          (c.v ? ' data-a="cplay" data-id="' + c.e.id + '"' : '') + '><span><b>' + esc(describe(c.e)) + '</b><small>' + esc(c.e.period) + ' · ' + esc(clockTime(c.e.ts)) +
-          '</small></span><small>' + where + '</small></button>';
+        h += '<div class="cliprow ' + (V.clipId === c.e.id ? 'sel ' : '') + (c.v && c.here ? '' : 'novid') + '" data-clip="' + c.e.id + '">' +
+          '<button class="cmain"' + (c.v ? ' data-a="cplay" data-id="' + c.e.id + '"' : '') + '><span><b>' + esc(describe(c.e)) + '</b><small>' + esc(c.e.period) + ' · ' + esc(clockTime(c.e.ts)) +
+          '</small></span><small>' + where + '</small></button>' +
+          (c.v ? '<button class="star ' + (inReel(c.e.id) ? 'on' : '') + '" data-a="cstar" data-id="' + c.e.id + '" aria-label="Add to or remove from the highlight reel">★</button>' : '') + '</div>';
       }
       h += '</section>';
     }
@@ -897,7 +964,7 @@
           ? 'its own timestamp says ' + esc(dateStr(v.fileTs)) + ' ' + esc(clockTime(v.fileTs)) + ', which is not during this game'
           : 'this video has no timestamp the app can read');
       }
-      h += '<div class="vid ' + (V.current === v.id ? 'sel' : '') + '"><b>Video ' + (i + 1) + ' · ' + Stats.clock(v.duration * 1000) + '</b>' +
+      h += '<div class="vid ' + (V.current === v.id ? 'sel' : '') + '" data-vid="' + v.id + '"><b>Video ' + (i + 1) + ' · ' + Stats.clock(v.duration * 1000) + '</b>' +
         '<small>' + status + '</small>' +
         (here ? '' : '<small class="needs">Add it again from Photos to play it. Its line-up is remembered.</small>') +
         '<div class="vidbtns">' +
@@ -980,17 +1047,44 @@
     else if (a === 'season') go('season');
     else if (a === 'video') {
       DB.get('meta', videoKey(S.game.id)).then((m) => {
-        S.video = { meta: m || { key: videoKey(S.game.id), gameId: S.game.id, videos: [] }, current: null, lining: false, busy: null, filter: 'all', period: 'all', clipId: null, clip: null };
+        S.video = { meta: m || { key: videoKey(S.game.id), gameId: S.game.id, videos: [] }, current: null, lining: false, busy: null, filter: 'all', period: 'all', clipId: null, clip: null, reelOn: false };
         go('video');
       });
     }
     else if (a === 'vplay' || a === 'vline') {
-      showVideo(el.dataset.id); S.video.lining = a === 'vline'; S.video.clipId = null; S.video.clip = null; render();
+      showVideo(el.dataset.id); S.video.lining = a === 'vline'; S.video.clipId = null; S.video.clip = null; S.video.reelOn = false; render();
       if (a === 'vplay') seekPlay(0);
       window.scrollTo(0, 0);
     }
     else if (a === 'vcancel') { S.video.lining = false; render(); }
-    else if (a === 'cplay') playClip(el.dataset.id);
+    else if (a === 'cplay') { if (S.video.reelOn && !inReel(el.dataset.id)) S.video.reelOn = false; playClip(el.dataset.id); }
+    else if (a === 'cstar') {
+      const m = S.video.meta;
+      const id = el.dataset.id;
+      const set = (m.reel || []).filter((x) => x !== id);
+      if (set.length === (m.reel || []).length) set.push(id);
+      m.reel = S.events.map((e) => e.id).filter((x) => set.indexOf(x) !== -1); // keep the reel in game order
+      saveVideoMeta(); refreshClipUI();
+    }
+    else if (a === 'reeladd') {
+      const m = S.video.meta;
+      const add = shownClips().filter((c) => c.v).map((c) => c.e.id);
+      m.reel = S.events.map((e) => e.id).filter((x) => add.indexOf(x) !== -1 || (m.reel || []).indexOf(x) !== -1);
+      saveVideoMeta(); refreshClipUI(); toast(m.reel.length + ' clips in the reel');
+    }
+    else if (a === 'reelclear') {
+      if (!window.confirm('Take every clip out of the highlight reel?')) return;
+      S.video.meta.reel = []; S.video.reelOn = false;
+      saveVideoMeta(); render();
+    }
+    else if (a === 'reelplay') {
+      const list = reelClips();
+      if (!list.length) { toast('No clips in the reel can be played'); return; }
+      S.video.reelOn = true;
+      playClip(list[0].e.id);
+      window.scrollTo(0, 0);
+    }
+    else if (a === 'reelstop') { S.video.reelOn = false; S.video.clip = null; if (videoEl) videoEl.pause(); refreshClipUI(); }
     else if (a === 'cprev') stepClip(-1);
     else if (a === 'cnext') stepClip(1);
     else if (a === 'cfilter') { S.video.filter = el.dataset.v; render(); }

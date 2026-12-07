@@ -187,3 +187,15 @@ video.player { width: 100%; max-height: 60vh; background: #000; border-radius: 1
 .cliprow > small { text-align: right; white-space: nowrap; }
 .cliprow.sel { border-color: var(--accent); background: #3a2a18; }
 .cliprow.novid { opacity: .55; }
+
+/* ----- highlight reel ----- */
+.cliprow { padding: 0; background: var(--btn); border-radius: 12px; overflow: hidden; }
+.cliprow .cmain { flex: 1; display: flex; justify-content: space-between; align-items: center; text-align: left; gap: 8px; padding: 10px 12px; min-height: 54px; background: transparent; border-radius: 0; }
+.cliprow .cmain > small { text-align: right; white-space: nowrap; }
+.cliprow.sel .cmain { background: transparent; }
+.cliprow .star { flex: 0 0 52px; align-self: stretch; background: transparent; border-radius: 0; border-left: 1px solid #34425c; font-size: 22px; color: #5d6b85; }
+.cliprow .star.on { color: var(--accent); }
+.reelbar { background: var(--bg); border: 1px solid #34425c; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; }
+.reelbar small { display: block; color: var(--muted); margin-top: 2px; }
+.reelbar .big { margin-top: 10px; min-height: 52px; }
+.reeltag { margin: 8px 2px 0; color: var(--accent); font-weight: 700; font-size: 13px; }
