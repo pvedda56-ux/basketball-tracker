@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 13; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 14; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -1021,7 +1021,7 @@
         }
         await seek(c.start);
         try { await vid.play(); } catch (e) { throw new Error('this device would not let the app start the video by itself (' + (e && e.name) + ')'); }
-        if (rec.state === 'inactive') rec.start(); else if (rec.state === 'paused') rec.resume();
+        if (rec.state === 'inactive') rec.start(1000);
         await new Promise((resolve, reject) => {
           let lastT = vid.currentTime, lastMove = Date.now();
           const tick = () => {
@@ -1033,7 +1033,7 @@
           tick();
         });
         vid.pause();
-        if (rec.state === 'recording' && rec.pause) rec.pause(); // don't record the gap while the next clip loads
+        // The recorder is left running between clips. Pausing and resuming it froze the picture on iPhone (sound kept going).
       }
     } catch (e) { console.error(e); failed = (e && e.message) || 'unknown problem'; }
 
