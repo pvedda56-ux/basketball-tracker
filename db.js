@@ -92,6 +92,13 @@
         periodFormat: 'halves', periodMinutes: null, foulLimit: 5, order: 2
       });
     }
+    // Third team, for pickup games. Added on every device that does not have it yet.
+    if (!(await get('teams', 'open'))) {
+      await put('teams', {
+        id: 'open', name: 'Open Run', type: 'Pickup', season: '',
+        periodFormat: 'halves', periodMinutes: null, foulLimit: 5, order: 3
+      });
+    }
     const settings = await get('meta', 'settings');
     if (!settings) await put('meta', DEFAULT_SETTINGS);
   }

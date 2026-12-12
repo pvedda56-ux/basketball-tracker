@@ -136,7 +136,7 @@
   }
 
   /* ---------- player and team settings (name, jersey numbers, team names, format) ---------- */
-  const TEAM_DEFAULT_NAMES = { travel: 'City Travel', aau: 'AAU' };
+  const TEAM_DEFAULT_NAMES = { travel: 'City Travel', aau: 'AAU', open: 'Open Run' };
   function edited(item) {
     const r = item.rec;
     if (item.store === 'players') {

@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 14; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 15; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 

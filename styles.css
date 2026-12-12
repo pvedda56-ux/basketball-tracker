@@ -31,7 +31,7 @@ input[type=text], input[type=number], select {
   border: 1px solid #34425c; border-radius: 10px; padding: 12px; margin-top: 4px;
 }
 input::placeholder { color: #66748c; }
-.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.seg { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; }
 .seg button { min-height: 56px; font-weight: 700; border: 2px solid transparent; }
 .seg button.sel { border-color: var(--accent); background: #3a2a18; }
 .big { display: block; width: 100%; min-height: 60px; font-size: 18px; font-weight: 700; margin-top: 14px; }
@@ -124,7 +124,7 @@ table.stat.two td:last-child { font-weight: 700; }
 input[type=email], input[type=password] { width: 100%; font: inherit; font-size: 17px; color: var(--text); background: var(--bg); border: 1px solid #34425c; border-radius: 10px; padding: 12px; margin-top: 4px; }
 
 /* ----- season log ----- */
-.seg.three { grid-template-columns: repeat(3, 1fr); margin-bottom: 12px; }
+.seg.three { grid-template-columns: repeat(auto-fit, minmax(74px, 1fr)); margin-bottom: 12px; }
 .seg.three button { font-size: 14px; padding: 0 4px; }
 .tiles.four { grid-template-columns: repeat(4, 1fr); }
 .tiles.four .tile { padding: 12px 4px; }
