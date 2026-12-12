@@ -172,7 +172,9 @@
     // stats so writing notes on one device never overwrites taps or scores from another.
     let notesPulled = 0;
     const localNotes = {};
-    for (const m of await DB.all('meta')) if (m.key.indexOf('notes:') === 0) localNotes[m.key] = m;
+    // Video line-ups and the highlight reel list travel the same way (key "video:<game id>"). Only the list: never the videos.
+    const shared = (k) => k.indexOf('notes:') === 0 || k.indexOf('video:') === 0;
+    for (const m of await DB.all('meta')) if (shared(m.key)) localNotes[m.key] = m;
     for (const k in localNotes) {
       const mineAt = localNotes[k].updatedAt || 0;
       const theirsAt = byKey[k] ? Number(byKey[k].updated_at) : 0;
@@ -182,7 +184,7 @@
       }
     }
     for (const r of remote) {
-      if (r.key.indexOf('notes:') !== 0) continue;
+      if (!shared(r.key)) continue;
       const mineAt = localNotes[r.key] ? (localNotes[r.key].updatedAt || 0) : 0;
       if (Number(r.updated_at) > mineAt) {
         await DB.put('meta', Object.assign({}, r.data, { key: r.key, updatedAt: Number(r.updated_at) }));

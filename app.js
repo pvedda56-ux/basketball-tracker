@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 11; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 12; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -710,7 +710,7 @@
   function saveVideoMeta() {
     S.video.meta.updatedAt = Date.now();
     S.videoCount = S.video.meta.videos.length;
-    DB.put('meta', S.video.meta).catch(saveFailed);
+    DB.put('meta', S.video.meta).then(() => Sync.kick()).catch(saveFailed);
   }
   const tapEvents = () => S.events.filter((e) => e.stat !== 'court');
   const tapsIn = (v) => (v.startTs == null ? [] : tapEvents().filter((e) => e.ts >= v.startTs && e.ts <= v.startTs + v.duration * 1000));
@@ -821,8 +821,13 @@
     let h = '<div class="reelbar"><b>★ Highlight reel</b>';
     if (!all.length) return h + '<small>Tap ★ on the clips you want, or add every clip in the current filter.</small></div>';
     const secs = ok.reduce((a, c) => a + (c.end - c.start), 0);
-    h += '<small>' + ok.length + (ok.length === 1 ? ' clip' : ' clips') + ' · about ' + Stats.clock(secs * 1000) +
+    if (!ok.length) h += '<small>' + all.length + (all.length === 1 ? ' clip' : ' clips') + ' saved</small>';
+    else h += '<small>' + ok.length + (ok.length === 1 ? ' clip' : ' clips') + ' · about ' + Stats.clock(secs * 1000) +
       (all.length - ok.length ? ' · ' + (all.length - ok.length) + ' more need their video added again' : '') + '</small>';
+    if (!ok.length) {
+      h += '<div class="foulnote warn">Your reel is saved (' + all.length + (all.length === 1 ? ' clip' : ' clips') + '), but the videos are not open on this device right now. ' +
+        'Tap <b>Add videos from Photos</b> below and pick this game\'s videos again: the app recognises them and the reel is ready to play.</div>';
+    }
     if (ok.length) {
       h += '<button class="big primary" data-a="' + (V.reelOn ? 'reelstop' : 'reelplay') + '">' + (V.reelOn ? '■ Stop reel' : '▶ Play highlight reel') + '</button>' +
         (V.reelOn ? '' : '<button class="big" data-a="reelexport">Export reel as a video</button>');
