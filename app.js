@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 10; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 11; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -201,6 +201,7 @@
   }
 
   async function go(view) {
+    if (EXP && view !== 'video') EXP.cancel = true; // leaving the screen stops an export
     S.view = view;
     if (view !== 'video' && videoEl) videoEl.pause();
     if (view === 'board') wakeOn(); else wakeOff();
@@ -216,6 +217,7 @@
 
   /* ---------- screens ---------- */
   function render() {
+    if (EXP && S.view === 'video' && document.getElementById('exportslot')) return; // never redraw under a running export
     let html = '';
     if (S.saveError) {
       html += '<div class="alert">A tap did NOT save to this phone. Storage may be full or blocked. ' +
@@ -822,7 +824,8 @@
     h += '<small>' + ok.length + (ok.length === 1 ? ' clip' : ' clips') + ' · about ' + Stats.clock(secs * 1000) +
       (all.length - ok.length ? ' · ' + (all.length - ok.length) + ' more need their video added again' : '') + '</small>';
     if (ok.length) {
-      h += '<button class="big primary" data-a="' + (V.reelOn ? 'reelstop' : 'reelplay') + '">' + (V.reelOn ? '■ Stop reel' : '▶ Play highlight reel') + '</button>';
+      h += '<button class="big primary" data-a="' + (V.reelOn ? 'reelstop' : 'reelplay') + '">' + (V.reelOn ? '■ Stop reel' : '▶ Play highlight reel') + '</button>' +
+        (V.reelOn ? '' : '<button class="big" data-a="reelexport">Export reel as a video</button>');
     }
     return h + '</div>';
   }
@@ -888,6 +891,161 @@
     if (next) playClip(next.e.id); else toast(dir > 0 ? 'That was the last clip' : 'That was the first clip');
   }
 
+  /* ---------- game video, step 4 (trial): export the highlight reel as one video file ----------
+     The app plays the reel once into a hidden player, copies each frame onto a canvas, and records
+     that canvas (plus the sound) into a single file. It takes about as long as the reel runs. */
+  let EXP = null; // the export that is running, if any
+
+  function exportName() {
+    const g = S.game;
+    const d = new Date(g.date);
+    const day = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    const opp = (g.opponent || 'game').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'game';
+    return 'highlights-vs-' + opp + '-' + day;
+  }
+
+  async function exportReel() {
+    const V = S.video;
+    const list = reelClips();
+    if (!list.length) { toast('No clips in the reel can be played'); return; }
+    if (videoEl) videoEl.pause();
+    V.reelOn = false; V.clip = null; V.exported = null; V.exportMsg = null;
+    const types = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
+    const type = (window.MediaRecorder && HTMLCanvasElement.prototype.captureStream)
+      ? types.find((t) => MediaRecorder.isTypeSupported(t)) : null;
+    if (!type) { V.exportMsg = 'This browser cannot record video, so the reel cannot be exported on this device.'; render(); return; }
+
+    const vid = document.createElement('video');
+    vid.playsInline = true; vid.preload = 'auto'; vid.className = 'expvideo';
+    const canvas = document.createElement('canvas');
+    canvas.className = 'expcanvas';
+    const st = EXP = { cancel: false, vid: vid, canvas: canvas, audio: true };
+    V.exporting = { i: 0, n: list.length };
+    render();
+    const slot = document.getElementById('exportslot');
+    if (slot) { slot.appendChild(canvas); slot.appendChild(vid); }
+    wakeOn();
+
+    let actx = null, dest = null;
+    try { // sound: route the hidden player into the recording (it stays silent on the speaker)
+      const AC = window.AudioContext || window.webkitAudioContext;
+      actx = new AC();
+      await actx.resume();
+      dest = actx.createMediaStreamDestination();
+      actx.createMediaElementSource(vid).connect(dest);
+    } catch (e) { console.error(e); st.audio = false; }
+
+    const load = (url) => new Promise((resolve, reject) => {
+      if (vid.dataset.u === url && vid.readyState >= 1) { resolve(); return; }
+      vid.dataset.u = url;
+      vid.onloadedmetadata = () => resolve();
+      vid.onerror = () => reject(new Error('one of the videos could not be opened'));
+      vid.src = url;
+    });
+    const seek = (t) => new Promise((resolve) => {
+      let done = false;
+      const fin = () => { if (done) return; done = true; vid.removeEventListener('seeked', fin); resolve(); };
+      vid.addEventListener('seeked', fin);
+      vid.currentTime = t;
+      setTimeout(fin, 5000);
+    });
+
+    let rec = null, ctx2d = null, raf = 0, failed = null;
+    const chunks = [];
+    const draw = () => {
+      if (ctx2d && vid.readyState >= 2 && vid.videoWidth) {
+        const cw = canvas.width, ch = canvas.height;
+        const k = Math.min(cw / vid.videoWidth, ch / vid.videoHeight);
+        const w = vid.videoWidth * k, h = vid.videoHeight * k;
+        ctx2d.fillStyle = '#000'; ctx2d.fillRect(0, 0, cw, ch);
+        ctx2d.drawImage(vid, (cw - w) / 2, (ch - h) / 2, w, h);
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    try {
+      for (let i = 0; i < list.length && !st.cancel; i++) {
+        const c = list[i];
+        V.exporting.i = i;
+        const prog = document.getElementById('exportprog');
+        if (prog) prog.textContent = 'Clip ' + (i + 1) + ' of ' + list.length + ': ' + describe(c.e);
+        await load(VIDEO_FILES[c.v.id].url);
+        if (!rec) { // size the picture from the first clip: longest side 1280 at most
+          const k = Math.min(1, 1280 / Math.max(vid.videoWidth, vid.videoHeight));
+          canvas.width = Math.round(vid.videoWidth * k / 2) * 2;
+          canvas.height = Math.round(vid.videoHeight * k / 2) * 2;
+          ctx2d = canvas.getContext('2d');
+          const stream = canvas.captureStream(30);
+          if (dest && st.audio) dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+          rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 4000000 });
+          rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+          draw();
+        }
+        await seek(c.start);
+        try { await vid.play(); } catch (e) { throw new Error('this device would not let the app start the video by itself (' + (e && e.name) + ')'); }
+        if (rec.state === 'inactive') rec.start(); else if (rec.state === 'paused') rec.resume();
+        await new Promise((resolve, reject) => {
+          let lastT = vid.currentTime, lastMove = Date.now();
+          const tick = () => {
+            if (st.cancel || vid.ended || vid.currentTime >= c.end) { resolve(); return; }
+            if (vid.currentTime !== lastT) { lastT = vid.currentTime; lastMove = Date.now(); }
+            else if (Date.now() - lastMove > 8000) { reject(new Error('the video stopped playing partway through clip ' + (i + 1))); return; }
+            setTimeout(tick, 40);
+          };
+          tick();
+        });
+        vid.pause();
+        if (rec.state === 'recording' && rec.pause) rec.pause(); // don't record the gap while the next clip loads
+      }
+    } catch (e) { console.error(e); failed = (e && e.message) || 'unknown problem'; }
+
+    cancelAnimationFrame(raf);
+    vid.pause();
+    if (rec && rec.state !== 'inactive') await new Promise((resolve) => { rec.onstop = resolve; try { rec.stop(); } catch (e) { resolve(); } });
+    if (actx) actx.close().catch(() => {});
+    vid.removeAttribute('src');
+    EXP = null;
+    V.exporting = null;
+    if (S.view !== 'board') wakeOff();
+    const blob = chunks.length ? new Blob(chunks, { type: type.split(';')[0] }) : null;
+    if (failed) V.exportMsg = 'EXPORT FAILED: ' + failed + '.';
+    else if (st.cancel) V.exportMsg = 'Export cancelled.';
+    else if (!blob || !blob.size) V.exportMsg = 'EXPORT FAILED: the recording came out empty.';
+    else {
+      const ext = type.indexOf('mp4') !== -1 ? 'mp4' : 'webm';
+      V.exported = { blob: blob, url: URL.createObjectURL(blob), type: type.split(';')[0], ext: ext, name: exportName() + '.' + ext,
+        audio: st.audio, clips: list.length };
+    }
+    if (S.view === 'video') render();
+  }
+
+  function exportCardHTML() {
+    const V = S.video;
+    if (V.exporting) {
+      return '<section class="card"><h2>Exporting the highlight reel</h2>' +
+        '<p class="foulnote warn">Keep the app open and on screen until this finishes. It takes about as long as the reel runs.</p>' +
+        '<p id="exportprog" class="muted">Starting…</p><div id="exportslot"></div>' +
+        '<button class="big" data-a="exportcancel">Cancel export</button></section>';
+    }
+    if (V.exported) {
+      const x = V.exported;
+      const mb = (x.blob.size / 1048576).toFixed(1);
+      return '<section class="card"><h2>Highlight video ready</h2>' +
+        '<video class="player" controls playsinline preload="metadata" src="' + x.url + '"></video>' +
+        '<p class="muted small">' + x.clips + (x.clips === 1 ? ' clip' : ' clips') + ' · ' + mb + ' MB · ' + x.ext.toUpperCase() +
+        ' file · ' + (x.audio ? 'sound recorded' : 'NO SOUND (this device would not record it)') + '</p>' +
+        (x.ext === 'webm' ? '<p class="muted small">This device made a WEBM file. Instagram and Facebook usually want MP4; an iPhone or iPad should produce MP4.</p>' : '') +
+        '<button class="big primary" data-a="exportshare">Share or save the video</button>' +
+        '<a class="big linkbtn" href="' + x.url + '" download="' + esc(x.name) + '">Download the file</a>' +
+        '<p class="muted small">It is only held until you leave this screen. Save or share it now.</p>' +
+        '<button class="big" data-a="exportdone">Done</button></section>';
+    }
+    if (V.exportMsg) {
+      return '<section class="card"><h2>Export</h2><p class="foulnote ' + (V.exportMsg.indexOf('FAILED') !== -1 ? 'danger' : 'warn') + '">' + esc(V.exportMsg) +
+        '</p><button class="big" data-a="exportdone">OK</button></section>';
+    }
+    return '';
+  }
+
   function videoView() {
     const g = S.game;
     const V = S.video;
@@ -897,6 +1055,8 @@
     const clips = buildClips();
     let h = '<header class="bar"><button class="ghost" data-a="backsummary">‹ Game</button><h1>Game Video</h1><span></span></header><main>';
     h += '<p class="muted">vs ' + esc(g.opponent || 'opponent not entered') + ' · ' + esc(dateStr(g.date)) + '</p>';
+    h += exportCardHTML();
+    if (V.exporting) return h + '</main>';
 
     /* --- player --- */
     const cur = V.meta.videos.find((v) => v.id === V.current);
@@ -1047,7 +1207,7 @@
     else if (a === 'season') go('season');
     else if (a === 'video') {
       DB.get('meta', videoKey(S.game.id)).then((m) => {
-        S.video = { meta: m || { key: videoKey(S.game.id), gameId: S.game.id, videos: [] }, current: null, lining: false, busy: null, filter: 'all', period: 'all', clipId: null, clip: null, reelOn: false };
+        S.video = { meta: m || { key: videoKey(S.game.id), gameId: S.game.id, videos: [] }, current: null, lining: false, busy: null, filter: 'all', period: 'all', clipId: null, clip: null, reelOn: false, exporting: null, exported: null, exportMsg: null };
         go('video');
       });
     }
@@ -1083,6 +1243,21 @@
       S.video.reelOn = true;
       playClip(list[0].e.id);
       window.scrollTo(0, 0);
+    }
+    else if (a === 'reelexport') exportReel();
+    else if (a === 'exportcancel') { if (EXP) EXP.cancel = true; }
+    else if (a === 'exportdone') {
+      if (S.video.exported) URL.revokeObjectURL(S.video.exported.url);
+      S.video.exported = null; S.video.exportMsg = null; render();
+    }
+    else if (a === 'exportshare') {
+      const x = S.video.exported;
+      if (!x) return;
+      let file = null;
+      try { file = new File([x.blob], x.name, { type: x.type }); } catch (e) { /* older browser */ }
+      if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+        navigator.share({ files: [file], title: 'Highlights' }).catch((e) => { if (e && e.name !== 'AbortError') toast('Sharing did not work: ' + e.name); });
+      } else toast('This device cannot share a file from here. Use Download the file.');
     }
     else if (a === 'reelstop') { S.video.reelOn = false; S.video.clip = null; if (videoEl) videoEl.pause(); refreshClipUI(); }
     else if (a === 'cprev') stepClip(-1);

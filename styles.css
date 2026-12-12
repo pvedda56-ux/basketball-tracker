@@ -199,3 +199,9 @@ video.player { width: 100%; max-height: 60vh; background: #000; border-radius: 1
 .reelbar small { display: block; color: var(--muted); margin-top: 2px; }
 .reelbar .big { margin-top: 10px; min-height: 52px; }
 .reeltag { margin: 8px 2px 0; color: var(--accent); font-weight: 700; font-size: 13px; }
+
+/* ----- reel export ----- */
+#exportslot { position: relative; }
+.expcanvas { width: 100%; max-height: 50vh; object-fit: contain; background: #000; border-radius: 10px; display: block; }
+.expvideo { position: absolute; left: 0; top: 0; width: 2px; height: 2px; opacity: .01; pointer-events: none; }
+.linkbtn { display: flex; align-items: center; justify-content: center; background: var(--btn); color: var(--text); border-radius: 12px; text-decoration: none; }
