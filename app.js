@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 15; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 16; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -476,7 +476,10 @@
     const seasons = Array.from(new Set(S.seasonRows.map((r) => r.g.season || ''))).sort();
     const pick = seasons.indexOf(S.sSeason) === -1 ? 'all' : S.sSeason;
     let rows = S.seasonRows;
+    // Pickup games (Open Run) only count under their own filter, never in "All games"
+    const pickupLeftOut = S.sFilter === 'all' ? rows.filter((r) => r.g.teamId === 'open').length : 0;
     if (S.sFilter !== 'all') rows = rows.filter((r) => r.g.teamId === S.sFilter);
+    else rows = rows.filter((r) => r.g.teamId !== 'open');
     if (pick !== 'all') rows = rows.filter((r) => (r.g.season || '') === pick);
     const n = rows.length;
     const T = Stats.totals([].concat.apply([], rows.map((r) => r.ev)));
@@ -494,6 +497,10 @@
       h += '<button class="' + (S.sFilter === t.id ? 'sel' : '') + '" data-a="sfilter" data-id="' + t.id + '">' + esc(t.name) + '</button>';
     }
     h += '</div>';
+    if (pickupLeftOut) {
+      const on = S.teams.find((t) => t.id === 'open');
+      h += '<p class="muted small">' + pickupLeftOut + ' ' + esc(on ? on.name : 'Open Run') + (pickupLeftOut === 1 ? ' game is' : ' games are') + ' not counted here. Tap ' + esc(on ? on.name : 'Open Run') + ' to see ' + (pickupLeftOut === 1 ? 'it' : 'them') + '.</p>';
+    }
     if (seasons.length > 1) {
       h += '<label class="label">Season<select data-seasonpick="1"><option value="all">All seasons</option>' +
         seasons.map((s) => '<option value="' + esc(s) + '"' + (pick === s ? ' selected' : '') + '>' + esc(s || 'Season not entered') + '</option>').join('') +
