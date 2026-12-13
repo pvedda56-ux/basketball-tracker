@@ -43,18 +43,32 @@
     }
     return j;
   }
+  const sessionRec = (j, email) => ({
+    key: 'session', access_token: j.access_token, refresh_token: j.refresh_token,
+    expires_at: Date.now() + (j.expires_in || 3600) * 1000, email: (j.user && j.user.email) || email
+  });
   async function setSession(j, email) {
-    session = {
-      key: 'session', access_token: j.access_token, refresh_token: j.refresh_token,
-      expires_at: Date.now() + (j.expires_in || 3600) * 1000, email: (j.user && j.user.email) || email
-    };
+    session = sessionRec(j, email);
     await DB.put('meta', session);
   }
+  /* Signing in with a DIFFERENT family account than the one whose games are on this device
+     moves to that account's own storage area. Returns { switched: true } and the page must reload. */
   async function signIn(email, password) {
     if (!configured) throw new Error('The family database is not set up yet.');
     const j = await authCall('password', { email: email, password: password });
+    const who = String((j.user && j.user.email) || email).toLowerCase();
+    const owner = await DB.get('meta', 'owner');
+    if (owner && owner.email !== who) {
+      const area = DB.areaFor(who);
+      await DB.putInto(area, 'meta', sessionRec(j, email));
+      await DB.putInto(area, 'meta', { key: 'owner', email: who });
+      DB.remember(who, area);
+      DB.setActive(area);
+      return { switched: true };
+    }
     await setSession(j, email);
     state.error = null;
+    return { switched: false };
   }
   async function signOut() {
     session = null;
@@ -196,8 +210,8 @@
 
   async function run() {
     let profilePulled = 0, notesPulled = 0;
-    try { const p = await syncProfile(); profilePulled = p.settings; notesPulled = p.notes; state.profileError = null; }
-    catch (e) { console.error(e); state.profileError = (e && e.message) || 'unknown problem'; }
+    // Games go first. If the games on this device belong to another family account, the database
+    // refuses them and we stop here, before any names, notes or links are copied into the wrong account.
     const remote = await rest('GET', 'games?select=*');
     const remoteById = {};
     for (const r of remote) remoteById[r.id] = r;
@@ -214,6 +228,13 @@
       if (!g || Number(r.updated_at) > g.updatedAt) { await pullGame(r); pulled++; }
       else if (g.syncedAt !== g.updatedAt && Number(r.updated_at) === g.updatedAt) { g.syncedAt = g.updatedAt; await DB.put('games', g); }
     }
+    // A clean game sync proves this device's games belong to this account: remember that.
+    if (!(await DB.get('meta', 'owner'))) {
+      const who = String(session.email || '').toLowerCase();
+      if (who) { await DB.put('meta', { key: 'owner', email: who }); DB.remember(who, DB.areaName()); }
+    }
+    try { const p = await syncProfile(); profilePulled = p.settings; notesPulled = p.notes; state.profileError = null; }
+    catch (e) { console.error(e); state.profileError = (e && e.message) || 'unknown problem'; }
     return { pushed: pushed, pulled: pulled, profilePulled: profilePulled, notesPulled: notesPulled };
   }
 
@@ -233,6 +254,7 @@
       console.error(e);
       state.error = (e && e.message) || 'unknown problem';
       if (/Failed to fetch|NetworkError|Load failed/i.test(state.error)) state.error = 'could not reach the family database';
+      else if (/row-level security/i.test(state.error)) state.error = 'the games on this device belong to a DIFFERENT family account, so nothing was copied. Sign out, then sign in with the account these games were scored under';
     }
     busy = false;
     onChange(result);

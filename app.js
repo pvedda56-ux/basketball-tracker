@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 16; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 17; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -1219,7 +1219,8 @@
         '<label class="label" for="fp">Family password</label>' +
         '<input id="fp" name="password" type="password" autocomplete="current-password">' +
         '<p class="alertline" id="signinmsg"></p>' +
-        '<button class="big primary" type="submit">Sign in</button></form>';
+        '<button class="big primary" type="submit">Sign in</button></form>' +
+        '<p class="muted small">Signing in with a different family account switches this device to that family\'s games. Each account\'s games are kept apart on this device, and switching back brings yours back.</p>';
     }
     h += '<p class="muted small">App version ' + APP_VERSION + '</p>' +
       '<button class="big" data-a="update">Check for app update</button></section>';
@@ -1380,7 +1381,7 @@
         .then(() => window.location.reload());
     }
     else if (a === 'signout') {
-      if (!window.confirm('Sign out on this phone? Games already on this phone stay here.')) return;
+      if (!window.confirm('Sign out on this phone? Games already on this phone stay here. To switch families, sign out and then sign in with the other family account.')) return;
       Sync.signOut().then(() => go('settings'));
     }
     else if (a === 'pickteam') {
@@ -1411,7 +1412,7 @@
       const msg = document.getElementById('signinmsg');
       msg.textContent = 'Signing in…';
       Sync.signIn(f.email.value.trim(), f.password.value)
-        .then(() => go('settings'))
+        .then((r) => { if (r && r.switched) { msg.textContent = 'Switching to that family\'s games…'; location.reload(); } else go('settings'); })
         .catch((e) => { msg.textContent = 'Could not sign in: ' + ((e && e.message) || 'no connection'); });
     }
   });

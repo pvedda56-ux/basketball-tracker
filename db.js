@@ -5,13 +5,34 @@
 (function () {
   'use strict';
 
-  const DB_NAME = 'basketball-tracker';
+  /* Each family account gets its own storage area on this device, so two families never mix.
+     localStorage only remembers WHICH area is in use and which account owns which area. */
+  const FIRST_DB = 'basketball-tracker';
+  let DB_NAME = FIRST_DB;
+  try { DB_NAME = localStorage.getItem('bt-db') || FIRST_DB; } catch (e) { /* private mode: stay on the first area */ }
+  function accounts() { try { return JSON.parse(localStorage.getItem('bt-accounts') || '{}') || {}; } catch (e) { return {}; } }
+  function areaFor(email) { return accounts()[email] || (FIRST_DB + ':' + email); }
+  function remember(email, name) { const m = accounts(); m[email] = name; localStorage.setItem('bt-accounts', JSON.stringify(m)); }
+  function setActive(name) { localStorage.setItem('bt-db', name); }
   const DB_VERSION = 1;
   let db = null;
 
-  function open() {
+  function open() { return openArea(DB_NAME).then((d) => { db = d; return d; }); }
+  /* Write one record into another account's storage area (used when switching accounts). */
+  async function putInto(name, store, rec) {
+    const d = await openArea(name);
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = d.transaction(store, 'readwrite');
+        tx.objectStore(store).put(rec);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally { d.close(); }
+  }
+  function openArea(name) {
     return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      const req = indexedDB.open(name, DB_VERSION);
       req.onupgradeneeded = () => {
         const d = req.result;
         if (!d.objectStoreNames.contains('players')) d.createObjectStore('players', { keyPath: 'id' });
@@ -27,7 +48,7 @@
         }
         if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'key' });
       };
-      req.onsuccess = () => { db = req.result; resolve(db); };
+      req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
   }
@@ -103,5 +124,5 @@
     if (!settings) await put('meta', DEFAULT_SETTINGS);
   }
 
-  window.DB = { open, all, get, put, del, byIndex, deleteGame, seed, DEFAULT_SETTINGS };
+  window.DB = { open, all, get, put, del, byIndex, deleteGame, seed, DEFAULT_SETTINGS, putInto, areaFor, remember, setActive, areaName: () => DB_NAME };
 })();
