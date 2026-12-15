@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 17; // shown on screen so we can tell which version a device is running
+  const APP_VERSION = 18; // shown on screen so we can tell which version a device is running
   const app = document.getElementById('app');
   const toastEl = document.getElementById('toast');
 
@@ -196,7 +196,7 @@
     S.notes = (await DB.get('meta', noteKey(id))) || null;
     const vm = await DB.get('meta', videoKey(id));
     S.videoCount = vm ? vm.videos.length : 0;
-    S.highlight = (vm && vm.highlightUrl) || '';
+    S.links = linksOf(vm);
     if (S.view === 'season' || S.view === 'home') S.from = S.view;
     go(view || (g.status === 'live' ? 'board' : 'summary'));
   }
@@ -444,7 +444,7 @@
     h += '</table></div></section>';
 
     h += notesCard();
-    h += highlightCard();
+    h += linkCard('hl') + linkCard('fg');
     h += '<section class="card"><h2>Game video</h2><p class="muted">' +
       (S.videoCount ? S.videoCount + (S.videoCount === 1 ? ' video' : ' videos') + ' added for this game.' : 'No videos added yet.') +
       '</p><button class="big" data-a="video">' + (S.videoCount ? 'Open game video' : 'Add game video') + '</button></section>';
@@ -655,29 +655,43 @@
     const m = /^https:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?(?:[^#]*&)?v=|shorts\/|live\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{11})(?:[?&#\/]|$)/.exec(url || '');
     return m ? m[1] : null;
   }
-  function highlightCard() {
-    const url = S.highlight || '';
+  function youtubeList(url) {
+    const m = /^https:\/\/(?:www\.|m\.)?youtube\.com\/playlist\?(?:[^#]*&)?list=([A-Za-z0-9_-]{10,64})(?:[&#]|$)/.exec(url || '');
+    return m ? m[1] : null;
+  }
+  /* The two links a game can carry. Both live in the game's video record and sync with it. */
+  const LINKS = {
+    hl: { field: 'highlightUrl', title: 'Highlight video', open: 'Open the highlight video', frame: 'Highlight video',
+      empty: 'No highlight video linked yet. Upload the exported reel to YouTube, then paste its link here. Every signed-in device can then watch it from this game.' },
+    fg: { field: 'fullGameUrl', title: 'Full game video', open: 'Open the full game video', frame: 'Full game video',
+      empty: 'No full game video linked yet. Upload the whole game to YouTube, then paste its link here. If the game is in several videos, put them in a YouTube playlist and paste the playlist link.' }
+  };
+  function linkCard(k) {
+    const L = LINKS[k];
+    const url = (S.links && S.links[k]) || '';
     const id = youtubeId(url);
-    let h = '<section class="card"><h2>Highlight video</h2>';
-    if (id) {
-      h += '<div class="ytwrap"><iframe src="https://www.youtube-nocookie.com/embed/' + id + '?playsinline=1&rel=0" title="Highlight video" ' +
+    const list = id ? null : youtubeList(url);
+    let h = '<section class="card"><h2>' + L.title + '</h2>';
+    if (id || list) {
+      h += '<div class="ytwrap"><iframe src="https://www.youtube-nocookie.com/embed/' + (id ? id + '?' : 'videoseries?list=' + list + '&') + 'playsinline=1&rel=0" title="' + L.frame + '" ' +
         'allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></div>';
     }
-    if (url) h += '<a class="big linkbtn" href="' + esc(url) + '" target="_blank" rel="noopener">' + (id ? 'Open in YouTube' : 'Open the highlight video') + '</a>';
-    else h += '<p class="muted">No highlight video linked yet. Upload the exported reel to YouTube, then paste its link here. Every signed-in device can then watch it from this game.</p>';
-    h += '<label class="label" for="hl">' + (url ? 'Change the link' : 'Paste the video link') + '</label>' +
-      '<input id="hl" type="url" inputmode="url" autocapitalize="none" autocomplete="off" placeholder="https://youtu.be/…" value="' + esc(url) + '">' +
-      '<button class="big" data-a="hlsave">Save link</button>' +
-      (url ? '<button class="big" data-a="hlclear">Remove link</button>' : '') + '</section>';
+    if (url) h += '<a class="big linkbtn" href="' + esc(url) + '" target="_blank" rel="noopener">' + (id || list ? 'Open in YouTube' : L.open) + '</a>';
+    else h += '<p class="muted">' + L.empty + '</p>';
+    h += '<label class="label" for="' + k + '">' + (url ? 'Change the link' : 'Paste the video link') + '</label>' +
+      '<input id="' + k + '" class="linkin" type="url" inputmode="url" autocapitalize="none" autocomplete="off" placeholder="https://youtu.be/…" value="' + esc(url) + '">' +
+      '<button class="big" data-a="hlsave" data-k="' + k + '">Save link</button>' +
+      (url ? '<button class="big" data-a="hlclear" data-k="' + k + '">Remove link</button>' : '') + '</section>';
     return h;
   }
-  async function saveHighlight(url) {
+  const linksOf = (vm) => ({ hl: (vm && vm.highlightUrl) || '', fg: (vm && vm.fullGameUrl) || '' });
+  async function saveLink(k, url) {
     const g = S.game;
     const m = (await DB.get('meta', videoKey(g.id))) || { key: videoKey(g.id), gameId: g.id, videos: [] };
-    m.highlightUrl = url;
+    m[LINKS[k].field] = url;
     m.updatedAt = Date.now();
     await DB.put('meta', m);
-    S.highlight = url;
+    S.links = linksOf(m);
     Sync.kick();
     render();
   }
@@ -1331,13 +1345,14 @@
       saveVideoMeta(); render(); toast('Lined up to ' + describe(e));
     }
     else if (a === 'hlsave') {
-      const url = document.getElementById('hl').value.trim();
+      const k = el.dataset.k;
+      const url = document.getElementById(k).value.trim();
       if (!/^https:\/\/[^\s"<>]+\.[^\s"<>]+$/.test(url)) { toast('That is not a link. It should start with https://'); return; }
-      saveHighlight(url).then(() => toast(youtubeId(url) ? 'Link saved' : 'Link saved (not a YouTube link, so it opens in the browser)')).catch(saveFailed);
+      saveLink(k, url).then(() => toast(youtubeId(url) || youtubeList(url) ? 'Link saved' : 'Link saved (not a YouTube link, so it opens in the browser)')).catch(saveFailed);
     }
     else if (a === 'hlclear') {
-      if (!window.confirm('Remove the highlight link from this game? The video itself is not deleted.')) return;
-      saveHighlight('').catch(saveFailed);
+      if (!window.confirm('Remove this link from the game? The video itself is not deleted.')) return;
+      saveLink(el.dataset.k, '').catch(saveFailed);
     }
     else if (a === 'vremove') {
       if (!window.confirm('Remove this video from the game? The video itself stays in Photos.')) return;
@@ -1489,8 +1504,8 @@
       if (S.view === 'summary' && S.game) {
         S.notes = S.notesByGame[S.game.id] || null;
         const vm = await DB.get('meta', videoKey(S.game.id));
-        const typing = document.activeElement && document.activeElement.id === 'hl';
-        S.highlight = (vm && vm.highlightUrl) || '';
+        const typing = document.activeElement && document.activeElement.classList.contains('linkin');
+        S.links = linksOf(vm);
         if (!typing) render();
       }
       else if (S.view === 'season') { await loadSeason(); render(); }
